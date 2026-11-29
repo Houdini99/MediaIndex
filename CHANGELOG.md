@@ -6,8 +6,46 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The feed fetches the next page while three slides are still left to
+  watch, instead of on the last one, so a quick swipe no longer lands on
+  "Loading more…".
+- The next video in the feed starts buffering while the current slide is
+  on screen, so it is ready to play when you swipe to it.
+- While a photo or video in the feed is still loading, its thumbnail is
+  shown, blurred, in its place instead of a black screen.
+- The video progress bar in the feed moves smoothly instead of in
+  quarter-second steps.
+
 ### Fixed
 
+- Changing the feed's filters while a page was still loading no longer
+  mixes the old filters' slides into the new feed or leaves "Loading
+  feed…" stuck above the first slide.
+- A feed page that never answers (a phone changing networks) now gives up
+  after 20 seconds. A failed page is tried again by itself, waiting a
+  little longer each time, and at once when the connection comes back, so
+  a running slideshow no longer stops at the first network blip.
+- Swiping quickly past a video with sound on no longer mutes the feed.
+- The feed no longer requests pages in an endless loop when everything
+  matching its filters has been deleted in the meantime; it shows the
+  empty message instead.
+- The feed no longer shows the same file twice in one pass when the
+  library changes while you scroll. The server keeps a feed's shuffled
+  order for as long as it is being read, instead of rebuilding it every
+  5 minutes.
+- Pressing ↓ or ↑ several times quickly in the feed moves that many
+  slides; presses made while the previous scroll was still moving were
+  lost.
+- Turning feed fullscreen on or off on a phone no longer scrolls the feed
+  to another photo or video. The browser's own fullscreen changes the
+  screen size a moment after the button, which changed every slide's
+  height; the feed now holds the slide you are on through that, through
+  turning the phone, and through resizing the window on a computer, where
+  the fullscreen toggle also no longer animates its way back to the slide.
+- A file that fails to load in the feed shows "Could not load this file"
+  instead of a broken-image icon.
 - The Discord bot no longer gives up on an image-host page link (such as
   ImagePond) before Discord has shown its preview, the case where posting
   the same link a second time worked. It used to look at the message once

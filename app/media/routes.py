@@ -470,7 +470,11 @@ def api_media():
 
 # Shuffled-ID cache for the feed: without it every "load more" re-fetched all
 # matching IDs and reshuffled the full list just to slice one page. Keyed by
-# (seed + filters + viewer); entries expire so new uploads appear eventually.
+# (seed + filters + viewer). The expiry slides: every page read keeps the
+# entry alive, because a list rebuilt mid-walk (after an upload or a delete)
+# moves every page boundary and the feed repeats or skips items. New uploads
+# still arrive — at the feed's next reshuffle, which brings a new seed — and
+# an entry nobody reads for the TTL is rebuilt.
 _FEED_CACHE_TTL = 300
 _FEED_CACHE_MAX = 64
 _feed_cache = {}
@@ -483,6 +487,7 @@ def _shuffled_feed_ids(seed, ft, search, exclude_tags, include_tags, viewer_id):
     with _feed_cache_lock:
         hit = _feed_cache.get(key)
         if hit and now - hit[0] < _FEED_CACHE_TTL:
+            _feed_cache[key] = (now, hit[1])
             return hit[1]
     ids = get_media_ids(ft, search, exclude_tags, include_tags=include_tags, viewer_id=viewer_id)
     random.Random(seed).shuffle(ids)

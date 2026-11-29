@@ -277,6 +277,26 @@ def test_expired_cache_entry_is_recomputed(client, logged_in, monkeypatch):
     assert _page(client, seed=5, page=1)['total'] == 5
 
 
+def test_reading_a_cached_list_keeps_it_alive(client, logged_in, monkeypatch):
+    """The expiry slides. A list that expired while it was being walked was
+    rebuilt underneath the walk, and once the library had changed the page
+    boundaries moved: the next page repeated or skipped items."""
+    from app.media import routes
+    clock = [1000.0]
+    monkeypatch.setattr(routes.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(routes, '_FEED_CACHE_TTL', 100)
+    _seed_media(logged_in, 2)
+    assert _page(client, seed=5, page=1)['total'] == 2
+    _seed_media(logged_in, 3, start=50)
+
+    for _ in range(3):                  # 240 s of reading, 80 s apart
+        clock[0] += 80
+        assert _page(client, seed=5, page=1)['total'] == 2
+
+    clock[0] += 101                     # then nobody reads it for the TTL
+    assert _page(client, seed=5, page=1)['total'] == 5
+
+
 # ── Auth ───────────────────────────────────────────────────────────────────
 def test_feed_api_requires_login(client):
     resp = client.get('/api/feed?seed=1&page=1')
