@@ -84,9 +84,10 @@ DM_INGEST = env.flag('DISCORD_DM_INGEST', True)
 # ingesting (a matching tag message ingests immediately; 0 = don't wait).
 FORWARD_TAG_WAIT = env.num('DISCORD_FORWARD_TAG_WAIT', 15)
 # Discord unfurls link embeds asynchronously — a page link (Tenor, image
-# host) may arrive before its embed exists. Re-fetch the message once after
-# this many seconds when a link yielded no ingestible media yet.
-EMBED_UNFURL_WAIT = 3.0
+# host) may arrive before its embed exists. A message whose page links
+# have no embed yet waits up to this many seconds for them, and ingests as
+# soon as they are all there.
+EMBED_UNFURL_WAIT = 10.0
 # Cap on a download from a link (in the text or behind an embed). Checked
 # against Content-Length up front and against the running total during the
 # transfer. Attachments on Discord's own CDN are bounded by Discord's

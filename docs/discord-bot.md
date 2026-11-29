@@ -114,8 +114,9 @@ The bot reads messages in the ingest channel from members holding
   a link becomes a file, including video sites through yt-dlp and Bunkr
   files and albums;
 - **media behind embeds**, such as GIFs from Discord's GIF picker and
-  image links Discord previews. If an embed isn't there yet, the bot looks
-  at the message once more a few seconds later.
+  image links Discord previews. Discord adds a link's preview a moment
+  after the message, so when a page link has none yet, the bot waits up
+  to 10 seconds for it and goes on as soon as every link has one.
 
 Large files are streamed to disk, not held in memory. A file from a link
 or an embed may be at most `DISCORD_LINK_MAX_MB` (512 MB). Discord's file

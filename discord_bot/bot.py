@@ -26,6 +26,7 @@ import functools
 import logging
 import os
 import tempfile
+import urllib.parse
 import uuid
 
 import aiohttp
@@ -94,6 +95,39 @@ class _LocalSource:
         self.filename = filename
         self.url = url
         self.size = os.path.getsize(path)
+
+
+# How often a message waiting for its link embeds is looked at again.
+EMBED_POLL_SECONDS = 0.5
+
+
+def _message_embeds(message):
+    """A message's embeds, its forwarded snapshots' included."""
+    embeds = list(getattr(message, 'embeds', None) or [])
+    for snapshot in getattr(message, 'message_snapshots', None) or []:
+        embeds.extend(getattr(snapshot, 'embeds', None) or [])
+    return embeds
+
+
+def _link_key(url):
+    """A link as Discord's embed may spell it back: same site and path,
+    give or take the scheme, `www.`, a trailing slash or a fragment."""
+    parts = urllib.parse.urlsplit(url or '')
+    host = (parts.hostname or '').removeprefix('www.')
+    return host, parts.path.rstrip('/'), parts.query
+
+
+def _unfurled(pages, embeds, others):
+    """Whether every link in `pages` has its embed. An embed is matched to
+    its link by URL; one naming no link of the message (a site's canonical
+    URL can differ from the one posted) stands in for one unmatched page.
+    `others` are the message's other links, whose embeds count for none."""
+    page_keys = {_link_key(u) for u in pages}
+    other_keys = {_link_key(u) for u in others} - page_keys
+    embed_keys = {_link_key(e.url) for e in embeds
+                  if getattr(e, 'url', None)} - other_keys
+    missing = page_keys - embed_keys
+    return len(missing) <= len(embed_keys - page_keys)
 
 
 class _PendingForward:
@@ -605,10 +639,9 @@ class IndexBot(discord.Client):
         sources, seen = [], set()
         texts = [message.content or '']
         attachments = list(message.attachments)
-        embeds = list(message.embeds)
+        embeds = _message_embeds(message)
         for snapshot in message.message_snapshots:
             attachments.extend(snapshot.attachments)
-            embeds.extend(getattr(snapshot, 'embeds', None) or [])
             texts.append(getattr(snapshot, 'content', None) or '')
         sources.extend(attachments)
 
@@ -627,19 +660,25 @@ class IndexBot(discord.Client):
                     seen.add(link)
                     sources.append(_UrlSource(link, fname, album))
         urls = [u for u in urls if u not in albums]
-        served = await self._sniff_links([u for u in urls if u not in seen])
+        # First call compiles every extractor's URL regex — off the loop.
+        claimed = set(await asyncio.to_thread(resolver.filter_resolvable,
+                                              list(dict.fromkeys(urls)))) \
+            if urls and self._resolver_enabled() else set()
+        served = await self._sniff_links(
+            [u for u in urls if u not in seen and u not in claimed])
         for url, (fetch_url, fname) in served.items():
             seen.update((url, fetch_url))
             sources.append(_UrlSource(fetch_url, fname))
 
         # Page links (Tenor, image hosts) carry their media in an embed,
         # which Discord unfurls asynchronously — it may not exist yet at
-        # message time. Re-fetch once before giving up on the links.
-        if urls and not sources and not embeds:
-            await asyncio.sleep(config.EMBED_UNFURL_WAIT)
-            with contextlib.suppress(discord.HTTPException):
-                refreshed = await message.channel.fetch_message(message.id)
-                embeds = list(refreshed.embeds)
+        # message time. Wait for the embeds of the links nothing else took;
+        # the ones a yt-dlp extractor claims don't need one.
+        pages = [u for u in dict.fromkeys(urls)
+                 if u not in seen and u not in claimed]
+        if pages:
+            embeds = await self._await_unfurls(message, pages,
+                                               seen | set(urls))
 
         for embed in embeds:
             if embed.url and embed.url in seen:
@@ -683,21 +722,46 @@ class IndexBot(discord.Client):
         and only the server's Content-Type says so. Discord's unfurler
         asks the server; so does this, with one HEAD per link.
 
-        Links a yt-dlp extractor claims (YouTube, TikTok, …) are never
-        asked. So in practice this is the few links per message that would
-        otherwise have gone to yt-dlp's metadata probe — which can't see a
-        bare file as media, because it has no codec or height to show.
+        The caller leaves out the links a yt-dlp extractor claims (YouTube,
+        TikTok, …), so those are never asked. In practice this is the few
+        links per message that would otherwise have gone to yt-dlp's
+        metadata probe — which can't see a bare file as media, because it
+        has no codec or height to show.
         """
         candidates = list(dict.fromkeys(urls))
-        if candidates and self._resolver_enabled():
-            # First call compiles every extractor's URL regex — off the loop.
-            claimed = set(await asyncio.to_thread(resolver.filter_resolvable,
-                                                  candidates))
-            candidates = [u for u in candidates if u not in claimed]
         if not candidates:
             return {}
         return await self._downloader.sniff_links(candidates,
                                                   config.ALLOWED_EXT)
+
+    @staticmethod
+    async def _await_unfurls(message, pages, others):
+        """The message's embeds, once Discord has unfurled `pages`.
+
+        Discord adds a link's embed with a MESSAGE_UPDATE, often seconds
+        after the message — longer for several links or a slow site.
+        discord.py applies that update to the cached message object the
+        bot was handed, so this polls the object itself, for at most
+        EMBED_UNFURL_WAIT seconds, and asks the API once more at the end
+        if an embed is still missing (a message not in the cache, such as
+        a redrive's, never changes in place).
+
+        A page that never gets an embed (a dead link, a site without
+        preview tags) costs the full wait before yt-dlp gets its turn.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + config.EMBED_UNFURL_WAIT
+        while True:
+            embeds = _message_embeds(message)
+            if _unfurled(pages, embeds, others):
+                return embeds
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(EMBED_POLL_SECONDS, remaining))
+        with contextlib.suppress(discord.HTTPException):
+            message = await message.channel.fetch_message(message.id)
+        return _message_embeds(message)
 
     @staticmethod
     def _embed_media(embed):

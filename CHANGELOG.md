@@ -6,6 +6,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The Discord bot no longer gives up on an image-host page link (such as
+  ImagePond) before Discord has shown its preview, the case where posting
+  the same link a second time worked. It used to look at the message once
+  more after 3 seconds, and only when nothing else in it was ingestible;
+  it now waits up to 10 seconds until every page link has its preview,
+  goes on as soon as they do, and waits also when the message carries
+  other media. Links yt-dlp handles itself, such as YouTube, no longer
+  wait for a preview at all.
+
 ## [1.4.0] — 2026-11-23
 
 The gallery's toolbar stays at the bottom of the screen, so search,
