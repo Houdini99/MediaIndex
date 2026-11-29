@@ -6,6 +6,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-11-29
+
+The feed loads ahead and recovers by itself: the next page arrives while
+three slides are still left, the next video buffers in advance, a
+loading file shows its thumbnail instead of black, and a failed page is
+tried again on its own. Turning fullscreen on or off on a phone keeps
+you on the same slide. The Discord bot waits for a link's preview
+instead of giving up on image-host pages.
+
+### Upgrading from 1.4.0
+
+- Rebuild the web app and Discord bot images with
+  `./build.sh web discord`. The Telegram bot and the database are
+  untouched.
+
 ### Changed
 
 - The feed fetches the next page while three slides are still left to
@@ -454,7 +469,8 @@ a network folder, Discord and Telegram.
 
 See [Security model](docs/security.md#known-limitations) for details.
 
-[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/Houdini99/MediaIndex/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Houdini99/MediaIndex/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Houdini99/MediaIndex/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Houdini99/MediaIndex/compare/v1.1.0...v1.2.0
