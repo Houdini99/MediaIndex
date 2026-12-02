@@ -10,6 +10,7 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
 - [How a link is handled](#how-a-link-is-handled)
 - [Video sites (yt-dlp)](#video-sites-yt-dlp)
 - [Bunkr](#bunkr)
+- [Filester](#filester)
 - [Site logins](#site-logins)
 - [YouTube PO tokens](#youtube-po-tokens)
 - [Limits](#limits)
@@ -31,7 +32,8 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
    type the index accepts, it is downloaded directly, under the filename the
    server offers if it offers one. This is how CDN links such as
    `https://files.example/ab/cd/<md5>`, which name no file, are recognised.
-   A Bunkr link that names no file is asked through Bunkr's API instead.
+   A Bunkr link that names no file, and a [Filester](#filester) link,
+   are asked through the site's own API instead.
    At most 4 links per message are asked, each with a 15-second timeout.
 4. **What is left**:
    - The **Discord bot** checks the page for a video with yt-dlp's generic
@@ -110,6 +112,27 @@ file.
 Bunkr changes its pages every few months. When it does, the link is
 answered with a 🚫 or a reply saying the page could not be read, and the
 container log has a `bunkr:` line naming the step that failed.
+
+## Filester
+
+yt-dlp has no Filester support either, so the bots handle Filester file
+links (`https://filester.gg/d/…`, or the same on `filester.me`)
+themselves (`bots_common/filester.py`). The link is a page, and the file
+behind it needs a download token that expires after half an hour. The
+bots ask Filester's API for the file the way the page's Download button
+does, with the link's own id, and the answer names the file, its
+original filename and a fresh token.
+
+As with Bunkr, the token is asked for right before every download, so a
+Telegram link waiting for its tags, or a Discord retry later on, still
+works. Each file counts against the direct-link limit (`*_LINK_MAX_MB`),
+and every request is checked like any other download. Folder links
+(`/f/…`) are not handled.
+
+A link Filester has no file for (deleted, or a mistyped id) is refused
+like any other page link, and the container log has a `filester:` line
+with Filester's reason. If the file goes away while a link waits for its
+tags or a retry, the 🚫 or reply gives that reason ("File not found").
 
 ## Site logins
 

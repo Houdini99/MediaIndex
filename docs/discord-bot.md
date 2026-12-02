@@ -111,8 +111,8 @@ The bot reads messages in the ingest channel from members holding
 
 - **attachments**, including in forwarded messages;
 - **links in the text** — see [Link downloads](link-downloads.md) for how
-  a link becomes a file, including video sites through yt-dlp and Bunkr
-  files and albums;
+  a link becomes a file, including video sites through yt-dlp, Bunkr
+  files and albums, and Filester files;
 - **media behind embeds**, such as GIFs from Discord's GIF picker and
   image links Discord previews. Discord adds a link's preview a moment
   after the message, so when a page link has none yet, the bot waits up

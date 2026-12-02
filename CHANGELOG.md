@@ -6,6 +6,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Both bots download Filester files (`filester.gg/d/…` and
+  `filester.me/d/…`). yt-dlp has no Filester support, so the Discord bot
+  answered these links with "Unsupported URL". The bots now ask
+  Filester's API for the file the way its Download button does, with a
+  fresh download token right before each download. See
+  [Link downloads](docs/link-downloads.md#filester).
+
 ## [1.5.0] — 2026-11-29
 
 The feed loads ahead and recovers by itself: the next page arrives while

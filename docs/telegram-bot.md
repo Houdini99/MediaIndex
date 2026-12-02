@@ -106,8 +106,9 @@ are announced in Discord like any other upload; private ones are not.
 ## Links
 
 Send a link, and the bot downloads what it points at: directly for a link
-to a file, through yt-dlp for video sites, and file by file for a
-[Bunkr](link-downloads.md#bunkr) file or album. [Link
+to a file, through yt-dlp for video sites, file by file for a
+[Bunkr](link-downloads.md#bunkr) file or album, and through Filester's
+API for a [Filester](link-downloads.md#filester) file. [Link
 downloads](link-downloads.md) describes how links are handled, logged in
 and limited. A page that no yt-dlp extractor recognises and that doesn't
 serve a file is refused.

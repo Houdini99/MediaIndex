@@ -20,10 +20,10 @@ They share how that fetch is made —
   * **A file, not a page.** A link can end in `.mp4` and still answer
     with a web page (a file host's viewer, a login wall). An HTML answer
     is refused rather than saved under the video's name.
-  * **Hosts that sign their files.** A Bunkr link is a page whose file
-    needs a fresh token; fetch() asks for one right before the transfer
-    (bots_common/bunkr.py). A Bunkr album is read into its files' links
-    first (Downloader.read_albums).
+  * **Hosts that sign their files.** A Bunkr or Filester link is a page
+    whose file needs a fresh token; fetch() asks for one right before the
+    transfer (bots_common/bunkr.py, bots_common/filester.py). A Bunkr
+    album is read into its files' links first (Downloader.read_albums).
 
 — and the Downloader that owns the session both use. Each bot subclasses
 it with what it does around the fetch (the Discord bot re-signs an
@@ -35,11 +35,22 @@ import time
 
 import aiohttp
 
-from . import bunkr, parsing, sniff
+from . import bunkr, filester, parsing, sniff
 from .resolver import PROGRESS_INTERVAL
 
 #: Content types that mean "you got the web page, not the file".
 _PAGE_TYPES = frozenset({'text/html', 'application/xhtml+xml'})
+
+#: File hosts whose links are pages in front of a file that needs a fresh
+#: token. Each module offers is_file_link, sniff_link (named at message
+#: time), file_url (tokened at download time) and Unreadable.
+_TOKEN_HOSTS = (bunkr, filester)
+
+
+def _token_host(url):
+    """The module that fetches `url`'s file, when it is one of
+    _TOKEN_HOSTS' file links; else None."""
+    return next((h for h in _TOKEN_HOSTS if h.is_file_link(url)), None)
 
 
 class TooLarge(Exception):
@@ -88,13 +99,14 @@ class Downloader:
         parallel — one HEAD each, every hop past `require_public` first
         (see bots_common/sniff.py).
 
-        A Bunkr link is asked through Bunkr's own API instead, since a HEAD
-        only ever finds its page, and keeps the link as the URL to fetch:
-        its file needs a token minted at download time (see fetch)."""
+        A Bunkr or Filester link is asked through the site's own API
+        instead, since a HEAD only ever finds its page, and keeps the link
+        as the URL to fetch: its file needs a token minted at download
+        time (see fetch)."""
         urls = list(dict.fromkeys(urls))[:sniff.MAX_PER_MESSAGE]
         session = self.session()
         found = await asyncio.gather(*(
-            (bunkr.sniff_link if bunkr.is_file_link(url) else sniff.sniff)(
+            (host.sniff_link if (host := _token_host(url)) else sniff.sniff)(
                 session, url, allowed_ext)
             for url in urls))
         return {url: hit for url, hit in zip(urls, found) if hit}
@@ -121,17 +133,19 @@ async def fetch(session, url, dst, label, max_bytes=None):
     means no cap). `dst` is reopened each call, so a retry cleanly
     overwrites a partial first attempt.
 
-    A Bunkr link is swapped for a freshly signed link to its file first.
+    A Bunkr or Filester link is swapped for a freshly tokened link to its
+    file first.
 
     Raises Blocked for a URL that is not on the public internet, TooLarge
     for an oversized file, NotAFile for a web page where the file should
     be, and aiohttp's own errors (ClientResponseError for an error status)
     for everything else.
     """
-    if bunkr.is_file_link(url):
+    host = _token_host(url)
+    if host:
         try:
-            url = await bunkr.file_url(session, url)
-        except bunkr.Unreadable as e:
+            url = await host.file_url(session, url)
+        except host.Unreadable as e:
             raise NotAFile(str(e)) from e
     async with sniff.follow_public(session, 'GET', url) as (_, resp):
         await _stream(resp, dst, label, max_bytes)
