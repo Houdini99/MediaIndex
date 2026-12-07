@@ -3,8 +3,11 @@ FROM python:3.11-slim
 
 # FFmpeg: video thumbnails and near-duplicate frame sampling call the
 # ffmpeg/ffprobe binaries directly (app/media/ffmpeg.py). No recommends:
-# they pulled in X11/desktop bits nothing here uses.
+# they pulled in X11/desktop bits nothing here uses. The upgrade takes
+# Debian security fixes the base image has not been rebuilt with yet; build
+# with `./build.sh --pull --no-cache` so this layer is not reused.
 RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
@@ -12,8 +15,11 @@ RUN apt-get update && \
 WORKDIR /app
 
 # Install Python libraries (cached layer)
+# The base image's setuptools vendors old wheel/jaraco.context copies that
+# scanners flag; a current setuptools carries fixed ones.
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade setuptools && \
+    pip install --no-cache-dir -r requirements.txt
 
 # Copy application code into the container. scripts/ ships because the CLI
 # scripts must run inside it (`docker exec mediaindex-web python

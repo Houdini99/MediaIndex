@@ -25,7 +25,11 @@ FROM python:3.11-slim
 ARG DENO_VERSION=2.9.6
 ARG DENO_SHA256_X86_64=394f07f4da2bebe6ce6f1e7ce0fa16429b29b08c35e3fac3fe25972676dff4b2
 ARG DENO_SHA256_AARCH64=9a46afc6c392c7cd2ff71a31558935545b46408d0e87f7a86908c712721c046e
+# The upgrade takes Debian security fixes the base image has not been
+# rebuilt with yet; build with `./build.sh --pull --no-cache` so this layer
+# is not reused.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ffmpeg curl unzip \
     && rm -rf /var/lib/apt/lists/* \
     && case "$(dpkg --print-architecture)" in \
@@ -54,8 +58,11 @@ ARG BOT
 RUN case "$BOT" in discord|telegram) ;; \
       *) echo "build with --build-arg BOT=discord or BOT=telegram" >&2; exit 1 ;; esac
 
+# The base image's setuptools vendors old wheel/jaraco.context copies that
+# scanners flag; a current setuptools carries fixed ones.
 COPY ${BOT}_bot/requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --upgrade setuptools \
+    && pip install --no-cache-dir -r requirements.txt
 
 # yt-dlp is installed here and not in requirements.txt: sites break old
 # extractors constantly, so the newest yt-dlp is always wanted, but the

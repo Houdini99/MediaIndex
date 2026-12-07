@@ -4,7 +4,7 @@
 python-telegram-bot==21.9
 # The index client and the downloader in bots_common speak aiohttp
 # (discord.py brings its own for the Discord bot).
-aiohttp==3.11.11
+aiohttp==3.14.4
 redis==5.2.1
 # yt-dlp, yt-dlp-ejs and the bgutil PO-token plugin are NOT installed by
 # this file: pip's layer is cached on its contents, so a line here would
