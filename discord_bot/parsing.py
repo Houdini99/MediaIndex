@@ -13,8 +13,8 @@ import urllib.parse
 # Shared with the other bot — see bots_common/parsing.py. Re-exported so
 # callers keep using `parsing.<name>`.
 from bots_common.parsing import (  # noqa: F401
-    extract_urls, file_ext, format_progress, media_url_info, merge_tags,
-    parse_message_tags, split_tags, strip_urls,
+    extract_urls, file_ext, format_duration, format_progress, media_url_info,
+    merge_tags, parse_message_tags, split_tags, strip_urls,
 )
 
 
@@ -53,22 +53,6 @@ def parse_link_command(text):
     if code and not _LINK_CODE.fullmatch(code):
         return None
     return code
-
-
-def format_duration(seconds):
-    """Coarse human duration for a status line: '45s', '2m 30s', '1h 30m'.
-
-    Rounds to the two largest units — this labels a retry delay, not a
-    stopwatch.
-    """
-    seconds = int(max(0, seconds))
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes, sec = divmod(seconds, 60)
-    if minutes < 60:
-        return f"{minutes}m {sec}s" if sec else f"{minutes}m"
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}h {minutes}m" if minutes else f"{hours}h"
 
 
 def format_tag_links(tags, base_url, limit=1024):

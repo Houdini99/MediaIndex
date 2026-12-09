@@ -17,6 +17,7 @@ reverse-proxy route. Its variables are listed in
 - [Linking](#linking)
 - [Sending media and tags](#sending-media-and-tags)
 - [Links](#links)
+- [Retries and /stop](#retries-and-stop)
 - [Commands](#commands)
 - [File size and the local Bot API server](#file-size-and-the-local-bot-api-server)
 - [Troubleshooting](#troubleshooting)
@@ -86,7 +87,7 @@ bot asks for them. Then either:
 
 - **reply** with tags to the item, to tag just that item, or to the bot's
   question, to tag everything that question asked about (a photo album,
-  the links in one message, a Bunkr album); or
+  the links in one message, a Bunkr album or MEGA folder); or
 - **send a tag list** on its own, to tag everything you have waiting. Send
   ten photos, then type `holiday,beach`.
 
@@ -107,16 +108,59 @@ are announced in Discord like any other upload; private ones are not.
 
 Send a link, and the bot downloads what it points at: directly for a link
 to a file, through yt-dlp for video sites, file by file for a
-[Bunkr](link-downloads.md#bunkr) file or album, and through Filester's
-API for a [Filester](link-downloads.md#filester) file. [Link
-downloads](link-downloads.md) describes how links are handled, logged in
-and limited. A page that no yt-dlp extractor recognises and that doesn't
-serve a file is refused.
+[Bunkr](link-downloads.md#bunkr) file or album, through Filester's
+API for a [Filester](link-downloads.md#filester) file, and through
+Real-Debrid (over Cloudflare WARP) or straight from MEGA for a [MEGA](link-downloads.md#mega)
+file or folder. [Link downloads](link-downloads.md) describes how links
+are handled, logged in and limited. A page that no yt-dlp extractor
+recognises and that doesn't serve a file is checked for a video player of
+its own, and refused when it has none.
+
+A MEGA link sent without its key (the part after `#`) can't be read, so
+the bot asks for the key. Send it as your next message, or reply with it
+to the bot's question when several links wait. The link is then handled
+as if you had sent it whole, with the tags of its own message. `/pending`
+lists links waiting for a key and `/cancel` drops them too.
 
 The tag rules are the same as for media: `cats,funny https://…` is indexed
 right away, while a bare link is held until it gets tags, and nothing is
 fetched until then. Several links in one message are held separately.
 While a download runs, the bot shows "⬇️ Downloading…".
+
+Files of a MEGA folder, Bunkr album or file link that the index already
+holds from an earlier time are skipped before anything is downloaded or
+asked about. See [Links sent again](link-downloads.md#links-sent-again).
+
+## Retries and /stop
+
+An item that fails for a reason that may pass is tried again later: a
+network error, a server error from the site, MEGA's transfer quota,
+Telegram not handing over the file, or the index restarting or refusing
+the bot's login. The bot says when ("🔁 Trying it again in 1m (attempt
+2/6)"), and replies to your message with the result. Retries wait 60
+seconds, then twice as long each time, up to an hour, for 5 attempts. They
+are kept in Redis, so they survive a restart of the bot. Only what failed
+is tried again: the other files of the same folder or album are not
+downloaded twice. Answers that won't change are not retried: an
+unsupported type, a file over the limit, a link that no longer exists.
+`TELEGRAM_INGEST_RETRY=false` turns retries off; the other
+`TELEGRAM_INGEST_RETRY_*` variables tune them.
+
+`/stop` stops what the bot is doing for you:
+
+- the download running now (a MEGA folder or Bunkr album stops at the
+  file it is on, a video download within a few seconds);
+- messages you sent meanwhile that are still waiting their turn;
+- an album still arriving;
+- your queued retries.
+
+What is already in the index stays. Items waiting for tags or a MEGA key
+keep waiting; `/cancel` forgets those.
+
+The bot handles your messages in the order you sent them, one after the
+other, while other people's messages and your commands are handled
+straight away. `/pending` answers in the middle of a long download, and
+another user's 500-file folder doesn't hold you up.
 
 ## Commands
 
@@ -126,8 +170,9 @@ While a download runs, the bot shows "⬇️ Downloading…".
 | *(media or a link)* | Index it |
 | `/private` | Save what you send next as private |
 | `/public` | Back to public |
-| `/pending` | List what is waiting for tags |
+| `/pending` | List what is waiting for tags, and MEGA links waiting for their key |
 | `/cancel` | Forget what is waiting |
+| `/stop` | Stop the running download, what waits its turn, and queued retries ([more](#retries-and-stop)) |
 
 The bot only works in private chats.
 

@@ -1,0 +1,29 @@
+{# Dismissed-pairs panel of the Duplicates page; also served by
+   /admin/duplicates/panels. #}
+<div class="admin-section-title">Not duplicates <span class="count-badge {{ 'ok' if not dismissed }}">{{ dismissed|length }}</span></div>
+{% if dismissed %}
+<p class="admin-note">Pairs marked "not duplicates". They never match again until you restore them.</p>
+<form method="post" action="{{ url_for('admin.duplicates_undismiss') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+  <div class="tag-result-scroll">
+    <table class="admin-table">
+      <thead><tr><th></th><th>Pair</th><th>Files</th><th>Dismissed</th></tr></thead>
+      <tbody>
+        {% for a_id, b_id, a_file, b_file, when, who in dismissed %}
+        <tr>
+          <td class="cell-check"><input type="checkbox" name="pair" value="{{ a_id }}:{{ b_id }}" aria-label="Select #{{ a_id }} and #{{ b_id }}"></td>
+          <td class="cell-title cell-inline">#{{ a_id }} ↔ #{{ b_id }}</td>
+          <td class="mono" data-label="Files">{{ a_file|basename if a_file else '(deleted)' }} · {{ b_file|basename if b_file else '(deleted)' }}</td>
+          <td class="mono" data-label="Dismissed">{{ when.strftime('%Y-%m-%d %H:%M') if when else '—' }}{% if who %} · {{ who }}{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="dupe-scan-actions">
+    <button type="submit" class="btn btn-ghost btn-sm">Restore selected pairs</button>
+  </div>
+</form>
+{% else %}
+<p class="admin-empty">None. "Not duplicates" on a group puts its pairs here.</p>
+{% endif %}

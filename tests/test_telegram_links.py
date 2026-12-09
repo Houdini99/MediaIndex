@@ -105,7 +105,9 @@ def ytdlp(monkeypatch, tmp_path):
     yt-dlp is pretending to have produced."""
     state = types.SimpleNamespace(calls=[], error=None, name='A Video.mp4',
                                   site='youtube', path=None, rotate_to=None,
-                                  cookies_seen=None)
+                                  cookies_seen=None, probes=[],
+                                  probe_result=resolver.Probe('An article'),
+                                  probe_error=None, private=set())
 
     def filter_resolvable(urls):
         return [u for u in urls
@@ -130,9 +132,22 @@ def ytdlp(monkeypatch, tmp_path):
         return resolver.Resolved(state.path, state.name, state.site,
                                  bool(cookies))
 
+    def probe(url, cookies=None, pot_provider=None):
+        state.probes.append({'url': url, 'cookies': cookies,
+                             'pot_provider': pot_provider})
+        if state.probe_error is not None:
+            raise state.probe_error
+        return state.probe_result
+
+    def require_public(url):
+        if url in state.private:
+            raise sniff.Blocked("internal.example is not a public address")
+
     monkeypatch.setattr(resolver, 'available', lambda: True)
     monkeypatch.setattr(resolver, 'filter_resolvable', filter_resolvable)
     monkeypatch.setattr(resolver, 'resolve', resolve)
+    monkeypatch.setattr(resolver, 'probe', probe)
+    monkeypatch.setattr(sniff, 'require_public', require_public)
     monkeypatch.setattr(config, 'LINKS_ENABLED', True)
     monkeypatch.setattr(config, 'YTDLP_ENABLED', True)
     return state
@@ -319,14 +334,112 @@ def test_a_parked_link_is_only_taken_once(bot, ctx, store, ytdlp):
 def test_a_page_no_extractor_claims_is_refused(bot, ctx, store, ytdlp):
     """The extractor list is the gate that keeps arbitrary URLs — internal
     hosts included — out of the resolver. An unclaimed page is only asked
-    what it serves (one HEAD, public addresses only), and unless that is
-    media it is refused here rather than fetched blind."""
+    what it serves (one HEAD, public addresses only) and checked for a
+    video (metadata only); unless either finds media it is refused here
+    rather than fetched blind."""
     msg = link_message(ARTICLE)
     send(bot, msg, ctx)
     assert bot.downloads.sniffed == [ARTICLE]
+    assert [p['url'] for p in ytdlp.probes] == [ARTICLE]
     assert ytdlp.calls == [] and bot.downloads.calls == []
     assert run(store.count(msg.from_user.id)) == 0
     assert "can't download anything" in replies(msg)
+
+
+# ── Pages with their own video player (the generic-extractor probe) ──────
+WITH_PLAYER = resolver.Probe('A clip', None, False, 0, has_video=True)
+
+
+def test_a_page_with_its_own_video_is_probed_then_downloaded(bot, ctx,
+                                                             ytdlp):
+    """A page no site extractor claims, with a plain <video> on it: the
+    HEAD finds a web page, the probe finds the video, and yt-dlp's
+    generic extractor downloads it."""
+    ytdlp.probe_result = WITH_PLAYER
+    ytdlp.site = 'example.com'
+    send(bot, link_message(f'cats {ARTICLE}'), ctx)
+    assert [p['url'] for p in ytdlp.probes] == [ARTICLE]
+    assert [c['url'] for c in ytdlp.calls] == [ARTICLE]
+    assert bot.index.uploads[0]['filename'] == 'A Video.mp4'
+
+
+def test_a_bare_page_with_a_video_is_parked_not_downloaded(bot, ctx, store,
+                                                           ytdlp):
+    """The probe reads metadata; the download still waits for tags."""
+    ytdlp.probe_result = WITH_PLAYER
+    msg = link_message(ARTICLE)
+    send(bot, msg, ctx)
+    assert ytdlp.calls == []
+    entries = run(store.list(msg.from_user.id))
+    assert [e['url'] for e in entries] == [ARTICLE]
+    send(bot, link_message('cats'), ctx)
+    assert [c['url'] for c in ytdlp.calls] == [ARTICLE]
+
+
+def test_a_link_yt_dlp_or_a_head_settles_is_not_probed(bot, ctx, ytdlp):
+    send(bot, link_message(f'cats {VIDEO_PAGE} {BARE_FILE} {DIRECT_GIF}'),
+         ctx)
+    assert ytdlp.probes == []
+
+
+def test_a_private_address_is_never_probed(bot, ctx, store, ytdlp):
+    ytdlp.private.add(ARTICLE)
+    ytdlp.probe_result = WITH_PLAYER
+    msg = link_message(f'cats {ARTICLE}')
+    send(bot, msg, ctx)
+    assert ytdlp.probes == [] and ytdlp.calls == []
+    assert 'not a public address' in replies(msg)
+    assert "can't download anything" not in replies(msg)
+
+
+def test_a_page_of_several_videos_is_refused_with_a_reason(bot, ctx, ytdlp):
+    ytdlp.probe_result = resolver.Probe('Gallery', None, True, 3)
+    msg = link_message(f'cats {ARTICLE}')
+    send(bot, msg, ctx)
+    assert ytdlp.calls == []
+    assert 'holds 3 videos' in replies(msg)
+    assert "can't download anything" not in replies(msg)
+
+
+def test_a_page_yt_dlp_cannot_read_says_why(bot, ctx, ytdlp):
+    ytdlp.probe_error = resolver.ResolveError('HTTP Error 404: Not Found')
+    msg = link_message(f'cats {ARTICLE}')
+    send(bot, msg, ctx)
+    assert ytdlp.calls == []
+    assert 'HTTP Error 404' in replies(msg)
+
+
+def test_the_probe_runs_with_the_sites_stored_login(bot, ctx, ytdlp,
+                                                    monkeypatch):
+    monkeypatch.setattr(config, 'YTDLP_POT_PROVIDER', 'http://bgutil:4416')
+    bot.index.login = site_logins.StoredLogin('other', 'Other sites', 9,
+                                              STORED)
+    send(bot, link_message(f'cats {ARTICLE}'), ctx)
+    probe = ytdlp.probes[0]
+    assert probe['cookies'] and probe['pot_provider'] == 'http://bgutil:4416'
+    assert not os.path.exists(probe['cookies'])
+
+
+def test_probes_are_capped_per_message(bot, ctx, ytdlp, monkeypatch):
+    monkeypatch.setattr(config, 'YTDLP_MAX_PROBES', 2)
+    pages = [f'https://example.com/page-{n}' for n in range(5)]
+    send(bot, link_message('cats ' + ' '.join(pages)), ctx)
+    assert [p['url'] for p in ytdlp.probes] == pages[:2]
+
+
+def test_probes_can_be_turned_off(bot, ctx, ytdlp, monkeypatch):
+    monkeypatch.setattr(config, 'YTDLP_MAX_PROBES', 0)
+    msg = link_message(f'cats {ARTICLE}')
+    send(bot, msg, ctx)
+    assert ytdlp.probes == []
+    assert "can't download anything" in replies(msg)
+
+
+def test_nothing_is_probed_without_the_resolver(bot, ctx, ytdlp,
+                                                monkeypatch):
+    monkeypatch.setattr(resolver, 'available', lambda: False)
+    send(bot, link_message(f'cats {ARTICLE}'), ctx)
+    assert ytdlp.probes == []
 
 
 def test_the_refusal_says_when_the_resolver_is_missing(bot, ctx, monkeypatch,

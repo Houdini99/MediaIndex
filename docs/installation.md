@@ -44,24 +44,29 @@ services:
 | `telegram-bot` | `index-telegram-bot`, built here | the [Telegram bot](telegram-bot.md) |
 | `telegram-bot-api` | `aiogram/telegram-bot-api` | Telegram files up to 2000 MB |
 | `bgutil` | `brainicism/bgutil-ytdlp-pot-provider` | YouTube [link downloads](link-downloads.md#youtube-po-tokens) without a login |
+| `warp` | `index-warp`, built here | [Real-Debrid through Cloudflare WARP](link-downloads.md#real-debrid-through-cloudflare-warp) for MEGA links |
 
 The compose file uses images rather than building them, so it also works
-as a Portainer web-editor stack. That is why you build the three local
+as a Portainer web-editor stack. That is why you build the four local
 images with `./build.sh` first.
 
-Two networks: `proxy` is shared with your reverse proxy and must already
+Three networks: `proxy` is shared with your reverse proxy and must already
 exist; `backend` is internal and is the only network Postgres, Redis,
-`bgutil` and the Telegram Bot API server are on.
+`bgutil` and the Telegram Bot API server are on; `warp` holds only the
+WARP proxy and the two bots.
 
-The web app, the bots, `bgutil` and the Telegram Bot API server run with
+The web app, the bots, `bgutil`, `warp` and the Telegram Bot API server run with
 `no-new-privileges` and drop every Linux capability they don't need. See
 [Security](security.md#containers) for the details.
 
 **You don't need the bots?** Delete `discord-bot`, `telegram-bot`,
-`telegram-bot-api` and `bgutil` from your copy of the compose file. Keep
-the rest. With only one bot, delete the other bot's services, and delete
-`bgutil` only if neither bot is left (then also remove it from the remaining
-bot's `depends_on` and set its `*_YTDLP_POT_PROVIDER` to an empty value).
+`telegram-bot-api`, `bgutil` and `warp` from your copy of the compose file.
+Keep the rest. With only one bot, delete the other bot's services, and delete
+`bgutil` and `warp` only if neither bot is left (then also remove them from
+the remaining bot's `depends_on` and `networks`, set its
+`*_YTDLP_POT_PROVIDER` to an empty value, and leave `REAL_DEBRID_PROXY`
+empty). **No Real-Debrid account?** `warp` can stay; it is only used for
+Real-Debrid.
 
 ## Set up with Docker Compose
 
@@ -97,8 +102,9 @@ bot's `depends_on` and set its `*_YTDLP_POT_PROVIDER` to an empty value).
    Leave `INDEX_BOT_APP_PASSWORD` empty for now: the bots' app password
    can only be generated once the web app runs (step 6).
 
-3. **Build the images.** `./build.sh` builds the web app and both bots
-   from the repository root. `./build.sh web` builds only the web app.
+3. **Build the images.** `./build.sh` builds the web app, both bots and
+   the WARP proxy from the repository root. `./build.sh web` builds only
+   the web app.
 
    ```bash
    ./build.sh

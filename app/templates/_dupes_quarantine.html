@@ -1,0 +1,72 @@
+{# Quarantine panel of the Duplicates page: rendered with the page and again
+   by /admin/duplicates/panels whenever a resolve or an undo changes it. #}
+<div class="admin-section-head">
+  <div class="admin-section-title">Quarantine <span class="count-badge {{ 'ok' if not quarantine }}">{{ quarantine_count }}</span>
+    {% if quarantine %}<span class="size-note">{{ quarantine_size }}</span>{% endif %}
+  </div>
+  {% if quarantine %}
+  <div class="dupe-head-actions">
+    <form method="post" action="{{ url_for('admin.duplicates_quarantine_restore') }}" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+      <input type="hidden" name="all" value="1"/>
+      <button type="submit" class="btn btn-ghost btn-sm">Restore all</button>
+    </form>
+    <form method="post" action="{{ url_for('admin.duplicates_quarantine_purge') }}" class="inline-form"
+          data-confirm="Permanently delete all {{ quarantine_count }} quarantined item(s) ({{ quarantine_size }})? Files and thumbnails are removed from disk. This cannot be undone.">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+      <input type="hidden" name="all" value="1"/>
+      <button type="submit" class="btn btn-danger btn-sm">Delete all permanently</button>
+    </form>
+  </div>
+  {% endif %}
+</div>
+
+{% if quarantine %}
+<p class="admin-note">
+  Resolved duplicates wait here, tagged <code class="mono">dupe</code> and
+  <code class="mono">dupe-of:&lt;id&gt;</code>. Nothing has been deleted yet: restoring
+  puts each item's original tags back exactly.
+</p>
+<form method="post" action="{{ url_for('admin.duplicates_quarantine_purge') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+  <div class="tag-result-scroll">
+    <table class="admin-table">
+      <thead>
+        <tr><th></th><th>Preview</th><th>ID</th><th>Kept instead</th><th>Uploader</th><th>Size</th><th>Marked</th><th>Tags</th></tr>
+      </thead>
+      <tbody>
+        {% for mid, filepath, thumb, tags, owner, keeper_id, distance, marked_at, marker, bytes in quarantine %}
+        <tr>
+          <td class="cell-check"><input type="checkbox" name="media_id" value="{{ mid }}" aria-label="Select #{{ mid }}"></td>
+          <td class="cell-thumb">
+            {% if thumb %}
+            <a href="{{ url_for('media.serve_media', fname=filepath|basename) }}" target="_blank" rel="noopener">
+              <img class="dupe-mini" loading="lazy" src="{{ url_for('media.serve_thumb', fname=thumb|basename) }}" alt="">
+            </a>
+            {% else %}—{% endif %}
+          </td>
+          <td class="cell-title cell-inline">#{{ mid }}</td>
+          <td data-label="Kept instead">{% if keeper_id %}#{{ keeper_id }}{% else %}—{% endif %}</td>
+          <td data-label="Uploader">{{ owner or 'Unknown' }}</td>
+          <td data-label="Size">{{ bytes|human_size if bytes else '—' }}</td>
+          <td class="mono" data-label="Marked">{{ marked_at.strftime('%Y-%m-%d %H:%M') if marked_at else '—' }}{% if marker %} · {{ marker }}{% endif %}</td>
+          <td class="mono" data-label="Tags">{{ tags or '(none)' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="dupe-scan-actions">
+    <button type="submit" class="btn btn-danger btn-sm"
+            data-confirm="Permanently delete the selected item(s)? This cannot be undone.">
+      Delete selected permanently
+    </button>
+    <button type="submit" class="btn btn-ghost btn-sm"
+            formaction="{{ url_for('admin.duplicates_quarantine_restore') }}">
+      Restore selected
+    </button>
+  </div>
+</form>
+{% else %}
+<p class="admin-empty">Nothing quarantined. Resolving a group moves its duplicates here first. They are only deleted when you say so.</p>
+{% endif %}

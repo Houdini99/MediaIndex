@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import logging
 import os
+import threading
 import time
 import types
 
@@ -113,6 +114,15 @@ def test_resolve_picks_first_playlist_entry(tmp_path, monkeypatch):
     assert res.site == 'tiktok'
 
 
+@pytest.mark.parametrize('key', ['HTML5MediaEmbed', 'Generic'])
+def test_a_generic_page_is_tagged_with_its_host(tmp_path, monkeypatch, key):
+    """'html5mediaembed' names how the video was found, not where."""
+    _fake_ytdlp(monkeypatch, info={'title': 'Clip', 'extractor_key': key})
+    res = resolver.resolve('https://www.Example.club/a-clip/', str(tmp_path),
+                           10**6)
+    assert res.site == 'example.club'
+
+
 def test_resolve_wraps_download_errors(tmp_path, monkeypatch):
     _fake_ytdlp(monkeypatch, raise_error=RuntimeError('boom'), write_ext=None)
     with pytest.raises(resolver.ResolveError) as exc:
@@ -214,6 +224,38 @@ def test_progress_hook_stall_watchdog(monkeypatch):
     with pytest.raises(resolver.DownloadStalled):
         hook({'status': 'downloading', 'downloaded_bytes': 2_000})
     assert ctl['stalled']
+
+
+def test_a_set_cancel_ends_the_download_at_the_next_chunk():
+    """yt-dlp runs in a thread, which can't be cancelled: a stopped
+    resolve sets the event, and the hook ends the download from inside."""
+    cancel = threading.Event()
+    hook = resolver._progress_hook('http://u', {'stall': 30, 'stalled': False,
+                                                'cancel': cancel})
+    hook({'status': 'downloading', 'downloaded_bytes': 1_000})
+    cancel.set()
+    with pytest.raises(resolver.DownloadCancelled):
+        hook({'status': 'downloading', 'downloaded_bytes': 2_000})
+
+
+def test_a_cancelled_resolve_tells_its_thread_to_stop(monkeypatch):
+    seen = {}
+
+    def slow(*a, cancel=None, **kw):
+        seen['cancel'] = cancel
+        cancel.wait(5)            # a download, until it is told to stop
+        return None
+    monkeypatch.setattr(resolver, 'resolve', slow)
+
+    async def main():
+        task = asyncio.create_task(
+            resolver.resolve_async('u', _Login(), SETTINGS))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    asyncio.run(main())
+    assert seen['cancel'].is_set()
 
 
 def test_progress_hook_finished_rearms_watchdog(monkeypatch):
@@ -750,6 +792,29 @@ def test_probe_sees_a_real_video_format(monkeypatch):
     assert resolver.probe('u').has_media() is True
 
 
+def test_probe_sees_a_scraped_html5_video(monkeypatch):
+    """A page's own `<video><source src="….mp4">`, as the generic
+    extractor scrapes it: no codec, no size, only the file."""
+    _fake_probe(monkeypatch, info={'title': 'Clip', 'formats': [
+        {'format_id': '0', 'url': 'https://example.com/clip.mp4?id=0',
+         'ext': 'mp4', 'vcodec': None, 'acodec': None, 'height': None,
+         'protocol': 'https'}]})
+    assert resolver.probe('u').has_media() is True
+
+
+def test_probe_sees_a_scraped_hls_stream(monkeypatch):
+    _fake_probe(monkeypatch, info={'title': 'Clip', 'formats': [
+        {'ext': 'mp4', 'protocol': 'm3u8_native', 'vcodec': None}]})
+    assert resolver.probe('u').has_media() is True
+
+
+def test_probe_does_not_take_scraped_audio_for_video(monkeypatch):
+    _fake_probe(monkeypatch, info={'title': 'A podcast', 'formats': [
+        {'ext': 'mp3', 'vcodec': 'none', 'height': None},
+        {'ext': 'm4a', 'vcodec': None, 'height': None}]})
+    assert resolver.probe('u').has_media() is False
+
+
 def test_probe_finds_no_media_on_an_article(monkeypatch):
     _fake_probe(monkeypatch, info={'title': 'An article', 'formats': [
         {'vcodec': 'none', 'height': None}]})
@@ -818,6 +883,8 @@ def test_resolve_async_resolves_with_the_login_and_the_settings(tmp_path,
     res = asyncio.run(resolver.resolve_async('u', login, SETTINGS,
                                              str(tmp_path)))
     assert res is done
+    cancel = calls[0].pop('cancel')     # how a stop reaches the thread
+    assert isinstance(cancel, threading.Event) and not cancel.is_set()
     assert calls == [dict(url='u', tmpdir=str(tmp_path), max_bytes=10**6,
                           cookies='/x/cookies.txt', stall_timeout=5.0,
                           quality='720', pot_provider='http://bgutil:4416')]

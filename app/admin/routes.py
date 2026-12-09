@@ -1,7 +1,7 @@
 """Admin panel routes: user management, IP bans, bulk tag operations,
 integrity checks, and the log viewer.
 
-The near-duplicate finder's twelve endpoints live in app/admin/dupes_routes.py
+The near-duplicate finder's endpoints live in app/admin/dupes_routes.py
 — same blueprint, same URLs — because together with everything above they
 had made this one module 668 lines across six unrelated concerns.
 

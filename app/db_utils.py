@@ -197,6 +197,20 @@ CREATE INDEX IF NOT EXISTS idx_staging_user
 -- The *_by columns below are audit fields: ON DELETE SET NULL lets a row
 -- outlive the admin who acted (every reader LEFT JOINs users), so deleting
 -- that admin never fails on them.
+-- Where an item came from: one row per link-level source a bot fetched it
+-- from (a MEGA folder file, a Bunkr page, ...), so pasting the same link
+-- again later can skip what is already here instead of downloading it all
+-- just to have every file rejected as a duplicate. `source_key` is the
+-- sha256 of the bot's source id, never the id itself: a private item's
+-- origin is as much the owner's business as its contents.
+CREATE TABLE IF NOT EXISTS media.media_source (
+    source_key text        PRIMARY KEY,
+    media_id   bigint      NOT NULL REFERENCES media.media(id) ON DELETE CASCADE,
+    added_at   timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_media_source_media
+    ON media.media_source (media_id);
+
 -- One row per sampled frame: images/GIFs contribute a single frame_idx=0
 -- row, videos one per sampled timestamp. The 64-bit perceptual hashes are
 -- stored as *signed* bigints (Postgres has no unsigned type) — see the
@@ -266,8 +280,12 @@ CREATE TABLE IF NOT EXISTS media.dupe_job (
     started_by       bigint REFERENCES users.users(id) ON DELETE SET NULL,
     started_at       timestamptz,
     heartbeat        timestamptz,
-    finished_at      timestamptz
+    finished_at      timestamptz,
+    -- JSON the scan rewrites at every heartbeat for the progress panel:
+    -- phase, per-type counts, the items being fingerprinted right now, ETA.
+    detail           text
 );
+ALTER TABLE media.dupe_job ADD COLUMN IF NOT EXISTS detail text;
 -- At most one running job across all workers.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_dupe_job_one_running
     ON media.dupe_job ((state)) WHERE state = 'running';

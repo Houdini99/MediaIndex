@@ -106,6 +106,12 @@ class _Recorder:
     async def _handle_message(self, message, **kw):
         self.handled.append(message)
 
+    async def _take_mega_key(self, message):
+        return False             # no MEGA link waits for a key here
+
+    async def _stoppable(self, message, work):
+        await work               # as the bot runs it, minus the 🛑 registry
+
 
 def message(author, channel_id, mid=500):
     return types.SimpleNamespace(

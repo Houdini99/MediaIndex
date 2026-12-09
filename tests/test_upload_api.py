@@ -245,3 +245,141 @@ def test_the_type_tag_check_ignores_case(client, app):
     resp = _post(client, _png_bytes('olive'), headers=_basic('Bot'),
                  tags='Image')
     assert _stored_tags(resp) == ['Image', 'user:Bot']
+
+
+# ── Sources (repeat links skip what is already here) ──────────────────────
+def _known(client, sources, user='Bot'):
+    return client.post('/api/sources/known', json={'sources': sources},
+                       headers=_basic(user))
+
+
+def test_an_upload_remembers_its_source(client, app):
+    _account('Bot')
+    resp = _post(client, _png_bytes('red'), headers=_basic('Bot'),
+                 tags='cats', source='mega:AbCd1234/node0001')
+    fh = resp.get_json()['results'][0]['filehash']
+    known = _known(client, ['mega:AbCd1234/node0001', 'mega:AbCd1234/other'])
+    assert known.status_code == 200
+    body = known.get_json()['known']
+    assert set(body) == {'mega:AbCd1234/node0001'}
+    entry = body['mega:AbCd1234/node0001']
+    assert entry['filepath'].startswith(fh) and 'cats' in entry['tags']
+    assert entry['uploaded_by'] == 'Bot'
+
+
+def test_a_duplicate_upload_still_records_its_source(client, app):
+    """What was indexed before sources existed picks one up the next time
+    it comes through, so the time after that is skipped."""
+    _account('Bot')
+    data = _png_bytes('blue')
+    _post(client, data, headers=_basic('Bot'))
+    again = _post(client, data, headers=_basic('Bot'), source='bunkr:slug1')
+    assert again.get_json()['results'][0]['status'] == 'duplicate'
+    assert set(_known(client, ['bunkr:slug1']).get_json()['known']) == {
+        'bunkr:slug1'}
+
+
+def test_per_file_sources_override_the_shared_one(client, app):
+    _account('Bot')
+    resp = client.post(
+        '/api/upload', headers=_basic('Bot'),
+        content_type='multipart/form-data',
+        data={'file': [(io.BytesIO(_png_bytes('red')), 'a.png'),
+                       (io.BytesIO(_png_bytes('green')), 'b.png')],
+              'source': 'mega:Folder01/shared', 'source_1': 'mega:Folder01/b'})
+    assert [r['status'] for r in resp.get_json()['results']] == ['ok', 'ok']
+    known = _known(client, ['mega:Folder01/shared', 'mega:Folder01/b'])
+    assert set(known.get_json()['known']) == {'mega:Folder01/shared',
+                                              'mega:Folder01/b'}
+
+
+def test_sources_of_an_undelegated_account_are_ignored(client, app):
+    _account('Bot')
+    _account('alice')
+    _post(client, _png_bytes('red'), headers=_basic('alice'),
+          source='bunkr:fromalice')
+    assert _known(client, ['bunkr:fromalice']).get_json()['known'] == {}
+
+
+def test_a_malformed_source_is_not_recorded(client, app):
+    """A full URL could carry a MEGA key; only bare source ids are kept."""
+    _account('Bot')
+    bad = 'https://mega.nz/file/AbCd#secretkey'
+    _post(client, _png_bytes('red'), headers=_basic('Bot'), source=bad)
+    assert _known(client, [bad]).get_json()['known'] == {}
+    from app.db_utils import db_conn
+    with db_conn() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM media.media_source").fetchone()[0] == 0
+
+
+def test_sources_are_stored_hashed(client, app):
+    _account('Bot')
+    _post(client, _png_bytes('red'), headers=_basic('Bot'),
+          source='mega:Visible1/node')
+    from app.db_utils import db_conn
+    with db_conn() as conn:
+        (key,) = conn.execute(
+            "SELECT source_key FROM media.media_source").fetchone()
+    assert 'Visible1' not in key and len(key) == 64
+
+
+def test_a_known_private_source_leaks_nothing(client, app):
+    _account('Bot')
+    _account('bob', with_token=False)
+    _post(client, _png_bytes('purple'), headers=_basic('Bot'),
+          uploaded_for='bob', private='1', source='mega:Secret01/x')
+    entry = _known(client, ['mega:Secret01/x']).get_json()['known'][
+        'mega:Secret01/x']
+    assert set(entry) == {'id', 'is_private'} and entry['is_private'] is True
+
+
+def test_a_deleted_item_forgets_its_sources(client, app):
+    _account('Bot')
+    resp = _post(client, _png_bytes('red'), headers=_basic('Bot'),
+                 source='bunkr:gone')
+    fh = resp.get_json()['results'][0]['filehash']
+    from app.db_utils import db_conn
+    with db_conn() as conn:
+        conn.execute("DELETE FROM media.media WHERE filehash=%s", (fh,))
+    assert _known(client, ['bunkr:gone']).get_json()['known'] == {}
+
+
+def test_a_source_moves_to_the_newest_item(client, app):
+    _account('Bot')
+    _post(client, _png_bytes('red'), headers=_basic('Bot'), source='bunkr:s')
+    second = _post(client, _png_bytes('green'), headers=_basic('Bot'),
+                   source='bunkr:s')
+    fh = second.get_json()['results'][0]['filehash']
+    entry = _known(client, ['bunkr:s']).get_json()['known']['bunkr:s']
+    assert entry['filepath'].startswith(fh)
+
+
+def test_known_sources_is_for_delegated_accounts_only(client, app):
+    _account('alice')
+    assert _known(client, ['bunkr:x'], user='alice').status_code == 403
+    assert client.post('/api/sources/known',
+                       json={'sources': []}).status_code == 401
+
+
+def test_known_sources_validates_its_input(client, app):
+    _account('Bot')
+    resp = client.post('/api/sources/known', json={'sources': 'bunkr:x'},
+                       headers=_basic('Bot'))
+    assert resp.status_code == 400
+    too_many = [f'bunkr:{i}' for i in range(501)]
+    assert _known(client, too_many).status_code == 400
+    assert _known(client, ['', 'no colon', 42]).get_json()['known'] == {}
+
+
+def test_a_failure_to_record_a_source_does_not_fail_the_upload(
+        client, app, monkeypatch):
+    _account('Bot')
+    import app.media.routes as routes
+
+    def boom(*a):
+        raise RuntimeError('db hiccup')
+    monkeypatch.setattr(routes, 'record_source', boom)
+    resp = _post(client, _png_bytes('red'), headers=_basic('Bot'),
+                 source='bunkr:ok')
+    assert resp.get_json()['results'][0]['status'] == 'ok'

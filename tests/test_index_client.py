@@ -491,3 +491,66 @@ def test_a_refused_write_back_is_none(status):
     client = _site_client(FakeResponse(status=status, payload={}))
     login = StoredLogin('youtube', 'YouTube', 7, 'old')
     assert run(client.store_site_login(login, 'new')) is None
+
+
+# ── Known sources ─────────────────────────────────────────────────────────
+def _sources_client(answer):
+    calls = []
+
+    def handler(method, url, kw):
+        assert method == 'POST' and url.endswith('/api/sources/known'), url
+        calls.append(kw['json']['sources'])
+        return answer(kw['json']['sources'])
+    return _client(handler), calls
+
+
+def test_known_sources_returns_what_the_index_knows():
+    dup = {'id': 7, 'is_private': True}
+    client, calls = _sources_client(
+        lambda asked: FakeResponse(payload={'known': {'mega:a/b': dup}}))
+    assert run(client.known_sources(['mega:a/b', 'mega:a/c', None,
+                                     'mega:a/b'])) == {'mega:a/b': dup}
+    assert calls == [['mega:a/b', 'mega:a/c']]   # deduplicated, no None
+
+
+def test_known_sources_asks_in_chunks_of_the_index_limit():
+    client, calls = _sources_client(
+        lambda asked: FakeResponse(payload={'known': {asked[0]: {'id': 1}}}))
+    sources = [f'bunkr:{i:04d}' for i in range(1203)]
+    known = run(client.known_sources(sources))
+    assert [len(c) for c in calls] == [500, 500, 203]
+    assert set(known) == {'bunkr:0000', 'bunkr:0500', 'bunkr:1000'}
+
+
+def test_known_sources_with_nothing_to_ask_makes_no_call():
+    client, calls = _sources_client(lambda asked: FakeResponse(payload={}))
+    assert run(client.known_sources([None])) == {} and calls == []
+
+
+def test_an_index_without_the_endpoint_knows_nothing():
+    client, _ = _sources_client(lambda asked: FakeResponse(status=404))
+    assert run(client.known_sources(['bunkr:x'])) == {}
+
+
+def test_known_sources_without_an_answer_is_unavailable():
+    client, _ = _sources_client(lambda asked: FakeResponse(status=502))
+    with pytest.raises(IndexUnavailable):
+        run(client.known_sources(['bunkr:x']))
+
+
+def test_upload_sends_the_source(tmp_path):
+    f = tmp_path / 'pic.png'
+    f.write_bytes(b'x')
+    seen = {}
+
+    def handler(method, url, kw):
+        seen.update(kw)
+        return FakeResponse(payload={'results': [{'status': 'ok'}]})
+
+    client = _client(handler)
+    run(client.upload(str(f), 'pic.png', 'cats', source='mega:a/b'))
+    fields = dict((n, v) for n, v, _ in seen['data'].fields)
+    assert fields['source'] == 'mega:a/b'
+    run(client.upload(str(f), 'pic.png', 'cats'))
+    fields = dict((n, v) for n, v, _ in seen['data'].fields)
+    assert 'source' not in fields

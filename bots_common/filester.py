@@ -79,6 +79,12 @@ def is_file_link(url):
     return _slug(url) is not None
 
 
+def source_id(url):
+    """The index's source id for a Filester file link, else None."""
+    found = _slug(url)
+    return f'filester:{found[1]}' if found else None
+
+
 def api_file(payload):
     """(file URL, original filename) from the API's answer. The URL still
     carries its short-lived token, so it is only good for the download

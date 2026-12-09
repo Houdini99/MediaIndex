@@ -4,11 +4,11 @@
 #
 # docker-compose.yml deploys *prebuilt* images rather than building them —
 # that is what keeps it usable as a Portainer web-editor stack — so the
-# three images below have to exist in the local daemon before the stack
+# four images below have to exist in the local daemon before the stack
 # comes up. This is their build commands in one place, with the arguments
 # that are easy to forget.
 #
-#   ./build.sh                  build all three
+#   ./build.sh                  build all four
 #   ./build.sh web              build only index-app
 #   ./build.sh discord telegram build a subset
 #   ./build.sh --no-cache       any -flag is passed through to docker build
@@ -27,11 +27,13 @@ cd "$(dirname "$(readlink -f "$0")")"
 # name|tag|dockerfile. The name is what you type on the command line. Every
 # image builds from the repo root: the bots copy bots_common/ in beside their
 # own package, so their context cannot be their own directory. Both bots
-# build from one Dockerfile; the BOT build arg picks which.
+# build from one Dockerfile; the BOT build arg picks which. warp is the
+# bots' Cloudflare WARP proxy for Real-Debrid (warp/Dockerfile).
 IMAGES=(
   "web|index-app:latest|Dockerfile"
   "discord|index-discord-bot:latest|bots_common/Dockerfile"
   "telegram|index-telegram-bot:latest|bots_common/Dockerfile"
+  "warp|index-warp:latest|warp/Dockerfile"
 )
 
 DOCKER_ARGS=()
@@ -43,13 +45,14 @@ for arg in "$@"; do
       cat <<'USAGE'
 Build every image the stack builds locally, in one go.
 
-  ./build.sh                   build all three
+  ./build.sh                   build all four
   ./build.sh web               build only index-app
   ./build.sh discord telegram  build a subset
   ./build.sh --no-cache        any -flag is passed through to docker build
   ./build.sh --pull web        flags and targets can be mixed
 
-Images: web (index-app), discord (index-discord-bot), telegram (index-telegram-bot).
+Images: web (index-app), discord (index-discord-bot), telegram (index-telegram-bot),
+warp (index-warp).
 postgres, redis, the backup sidecar, telegram-bot-api and bgutil are upstream
 images and are pulled by the stack, never built here.
 USAGE
@@ -78,7 +81,7 @@ for target in "${TARGETS[@]}"; do
   done
   if [ -z "$found" ]; then
     echo "!! unknown image '$target'" >&2
-    echo "   known: web discord telegram" >&2
+    echo "   known: web discord telegram warp" >&2
     exit 2
   fi
 done

@@ -381,3 +381,211 @@ def test_two_albums_are_two_messages(bot):
     assert [m.text.splitlines()[0] for m in bot.log_channel.messages] == [
         '📚 <https://bunkr.cr/a/Qw3rTy12> “Holiday 2022”',
         '📚 <https://bunkr.cr/a/other> “Other”']
+
+
+# ── A retry skips what an earlier attempt settled ─────────────────────────
+#
+# The complaint: a 500-file MEGA folder hit one network error near the end,
+# and the retry downloaded all 500 again, only for the index to answer
+# "already indexed" for 499 of them. The retry now carries the hashes of
+# the sources that settled for good, and downloads only the rest.
+
+def _keys(sources):
+    return [botmod._settled_key(src) for src in sources]
+
+
+def test_a_failed_file_is_all_a_retry_downloads_again(bot):
+    alb = album(4)
+    sources = _sources(alb)
+    bot.fail[alb.files[2][0]] = botmod.aiohttp.ClientError()
+
+    run(bot._ingest_all(_channel_message(), sources, [], 0))
+
+    assert bot.downloads == [link for link, _ in alb.files]
+    assert bot._retry.calls == ['network error during the download '
+                                '(ClientError)']
+    keys = _keys(sources)
+    assert bot._retry.done == {keys[0], keys[1], keys[3]}
+
+    # The retry: the message is read again, so its sources are new objects.
+    bot.downloads.clear()
+    bot.fail.clear()
+    bot.log_channel.messages.clear()
+    run(bot._ingest_all(_channel_message(), _sources(alb), [], 1,
+                        done=set(bot._retry.done)))
+
+    assert bot.downloads == [alb.files[2][0]]
+    [msg] = bot.log_channel.messages
+    assert msg.text.splitlines()[1:3] == [
+        'Indexed for **alice** — tags: `discord`',
+        '♻️ 3 already done in an earlier attempt — not downloaded again']
+    assert '✅ `img2.jpg`' in msg.text
+    assert len(bot._retry.calls) == 1          # nothing left to retry
+
+
+def test_a_file_refused_for_good_is_not_tried_again(bot, monkeypatch):
+    monkeypatch.setattr(config, 'LINK_MAX_BYTES', 512_000_000)
+    alb = album(2)
+    sources = _sources(alb)
+    bot.fail[alb.files[0][0]] = TooLarge(900_000_000)     # won't change
+    bot.fail[alb.files[1][0]] = botmod.aiohttp.ClientError()
+
+    run(bot._ingest_all(_channel_message(), sources, [], 0))
+
+    assert bot._retry.done == {_keys(sources)[0]}
+
+
+def test_progress_counts_on_from_the_skipped_files():
+    board = Board()
+    st = status(board, album(5), skipped=3)
+    run(st.add('✅ `img3.jpg`'))
+    assert board.messages[0].text.endswith('⬇️ 4/5…')
+
+
+def test_settled_keys_are_stable_and_carry_no_mega_key():
+    att = types.SimpleNamespace(
+        id=77, url='https://cdn.discordapp.com/attachments/1/77/a.png?ex=1')
+    again = types.SimpleNamespace(
+        id=77, url='https://cdn.discordapp.com/attachments/1/77/a.png?ex=2')
+    assert botmod._settled_key(att) == botmod._settled_key(again)
+
+    pasted = botmod._UrlSource(
+        'https://cdn.discordapp.com/attachments/1/9/b.png?ex=1&hm=x', 'b.png')
+    resigned = botmod._UrlSource(
+        'https://cdn.discordapp.com/attachments/1/9/b.png?ex=2&hm=y', 'b.png')
+    assert botmod._settled_key(pasted) == botmod._settled_key(resigned)
+
+    key = 'K' * 22
+    mega_file = botmod._UrlSource(
+        f'https://mega.co.nz/#!FileA001!{key}!TstFoldr', 'a.jpg')
+    hashed = botmod._settled_key(mega_file)
+    assert len(hashed) == 16 and key not in hashed
+    other = botmod._UrlSource('https://mega.co.nz/#!FileB002!x!TstFoldr',
+                              'b.jpg')
+    assert botmod._settled_key(other) != hashed
+    assert botmod._settled_key('https://youtu.be/x') != \
+        botmod._settled_key(botmod._UrlSource('https://youtu.be/x', 'x'))
+
+
+def test_a_network_error_says_whether_it_was_the_download_or_the_upload(
+        bot):
+    async def upload(*a, **kw):
+        raise botmod.aiohttp.ClientError()
+    bot.index.upload = upload
+    run(bot._ingest_all(_channel_message(), _sources(album(1)), [], 0))
+    assert bot._retry.calls == ['network error during the upload to the '
+                                'index (ClientError)']
+
+
+def test_a_stopped_folder_says_where_it_stopped_and_queues_no_retry(bot):
+    """🛑 mid-folder: the status message ends on where it stopped instead
+    of a progress count, and nothing is retried."""
+    alb = album(3)
+    bot._running, bot._stopped, bot._pending_keys = {}, {}, {}
+    second = asyncio.Event()
+
+    async def download(src, dest):
+        bot.downloads.append(src.url)
+        if src.url == alb.files[1][0]:
+            second.set()
+            await asyncio.sleep(30)       # stopped in here
+    bot._downloader = types.SimpleNamespace(download=download)
+
+    async def main():
+        handler = asyncio.create_task(bot._stoppable(
+            _channel_message(),
+            bot._ingest_all(_channel_message(), _sources(alb), [], 0)))
+        await second.wait()
+        assert await bot._stop(1, 600) == "nothing more is downloaded"
+        await handler
+    run(main())
+
+    [msg] = bot.log_channel.messages
+    assert msg.text.splitlines()[-2:] == [
+        "🛑 Stopped at 1/3 — the rest wasn't downloaded",
+        'https://discord.test/channel']
+    assert bot.downloads == [alb.files[0][0], alb.files[1][0]]
+    assert bot._retry.calls == []
+
+
+# ── Files the index holds from an earlier paste ───────────────────────────
+KNOWN = {'id': 7, 'is_private': False, 'filepath': 'abc.jpg',
+         'tags': 'beach', 'uploaded_by': 'alice'}
+
+
+def test_an_albums_known_files_are_not_downloaded_again(bot):
+    """The same folder pasted a week later: what came in then is counted,
+    not fetched; only the rest is downloaded."""
+    alb = album(4)
+    bot.index.known = {'bunkr:img0-Q.jpg': KNOWN, 'bunkr:img2-Q.jpg': KNOWN}
+
+    run(bot._ingest_all(_channel_message(), _sources(alb), [], 0))
+
+    assert bot.downloads == [alb.files[1][0], alb.files[3][0]]
+    assert bot.index.asked == [[f'bunkr:img{i}-Q.jpg' for i in range(4)]]
+    assert bot.index.sources == ['bunkr:img1-Q.jpg', 'bunkr:img3-Q.jpg']
+    [msg] = bot.log_channel.messages
+    lines = msg.text.splitlines()
+    assert ('♻️ 2 already in the index from an earlier time — not '
+            'downloaded again') in lines
+    assert lines[-3:-1] == ['✅ `img1.jpg`', '✅ `img3.jpg`']
+    assert bot._retry.calls == []
+    assert sorted(bot.reactions) == sorted([botmod.DUPLICATE, botmod.OK])
+
+
+def test_an_album_the_index_holds_all_of_still_says_so(bot):
+    alb = album(3)
+    bot.index.known = {f'bunkr:img{i}-Q.jpg': KNOWN for i in range(3)}
+
+    run(bot._ingest_all(_channel_message(), _sources(alb), [], 0))
+
+    assert bot.downloads == []
+    [msg] = bot.log_channel.messages
+    assert msg.text == ('📚 <https://bunkr.cr/a/Qw3rTy12> “Holiday 2022”\n'
+                        '♻️ 3 already in the index from an earlier time — '
+                        'not downloaded again\n'
+                        'https://discord.test/channel')
+    assert bot.reactions == [botmod.DUPLICATE]
+
+
+def test_a_known_lone_link_names_the_item_without_downloading(bot):
+    link = 'https://mega.nz/file/AbCd1234#' + 'a' * 43
+    bot.index.known = {'mega:AbCd1234': KNOWN}
+
+    run(bot._ingest_all(_channel_message(),
+                        [botmod._UrlSource(link, 'clip.mp4')], [], 0))
+
+    assert bot.downloads == []
+    [msg] = bot.log_channel.messages
+    assert msg.text.startswith('♻️ `clip.mp4` — not downloaded, already '
+                               'indexed as [#7](')
+    assert 'a' * 43 not in str(bot.index.asked)
+
+
+def test_known_files_count_as_settled_for_a_retry(bot):
+    alb = album(3)
+    sources = _sources(alb)
+    bot.index.known = {'bunkr:img0-Q.jpg': KNOWN}
+    bot.fail[alb.files[2][0]] = botmod.aiohttp.ClientError()
+
+    run(bot._ingest_all(_channel_message(), sources, [], 0))
+
+    assert bot._retry.done == set(_keys(sources)[:2])
+
+
+def test_without_an_answer_from_the_index_everything_is_downloaded(bot):
+    alb = album(2)
+    bot.index.known = {'bunkr:img0-Q.jpg': KNOWN}
+    bot.index.known_error = botmod.IndexUnavailable('down')
+
+    run(bot._ingest_all(_channel_message(), _sources(alb), [], 0))
+
+    assert bot.downloads == [link for link, _ in alb.files]
+
+
+def test_links_without_a_source_id_are_not_asked_about(bot):
+    run(bot._ingest_all(
+        _channel_message(),
+        [botmod._UrlSource('https://cdn.example.com/a.jpg', 'a.jpg')], [], 0))
+    assert bot.index.asked == []
+    assert bot.index.sources == [None]

@@ -41,7 +41,7 @@ class CdnDownloader(Downloader):
         Raises sniff.Blocked, download.TooLarge (bots_common) or aiohttp's
         own errors."""
         cap = None if parsing.is_discord_cdn(url) else config.LINK_MAX_BYTES
-        await fetch(self.session(), url, dst, label, cap)
+        await fetch(self.session(), url, dst, label, cap, self.debrid)
 
     async def download(self, src, dst):
         """Download one source to disk, re-signing an expired Discord CDN

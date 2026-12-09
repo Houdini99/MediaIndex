@@ -155,3 +155,19 @@ def format_progress(done, total=None, speed=None, eta=None):
         m, s = divmod(int(eta), 60)
         parts.append(f"ETA {f'{m}m{s:02d}s' if m else f'{s}s'}")
     return ' · '.join(parts)
+
+
+def format_duration(seconds):
+    """Coarse human duration for a status line: '45s', '2m 30s', '1h 30m'.
+
+    Rounds to the two largest units — this labels a retry delay, not a
+    stopwatch.
+    """
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}m {sec}s" if sec else f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}m" if minutes else f"{hours}h"

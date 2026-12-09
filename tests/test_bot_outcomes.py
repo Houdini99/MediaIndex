@@ -28,7 +28,7 @@ class FakeQueue:
         self.delay = delay
 
     async def schedule(self, channel_id, message_id, reason, attempts=0,
-                       tags=None):
+                       tags=None, keys=None, done=None):
         self.calls.append({'channel_id': channel_id,
                            'message_id': message_id, 'reason': reason,
                            'attempts': attempts, 'tags': tags})

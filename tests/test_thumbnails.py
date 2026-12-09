@@ -26,7 +26,7 @@ from app.config import Config
 from app.media import tasks
 from app.media.crypto import iter_decrypted
 from app.media.db import get_media_by_hash, get_user_id_by_username
-from app.media.dupes_db import fetch_hashed_ids, store_hashes
+from app.media.dupes_db import fetch_index_state, store_results
 from app.media.ingest import ingest_file
 from app.media.processing import gen_image_thumb, versioned_thumb_name
 from app.media.thumb_repair import repair_rotated_thumbs
@@ -246,8 +246,8 @@ def test_repair_renames_rotated_thumbnails_only(library):
     uid, rotated, secret, upright = library
     old = {d: _thumb_of(d) for d in (rotated, secret, upright)}
     mids = [get_media_by_hash(d)[0] for d in (rotated, secret)]
-    for mid in mids:
-        store_hashes(mid, [(1, 2, 3)], 'thumb', 1, 10, 10, 100, 'image')
+    store_results([(mid, [(1, 2, 3)], 10, 10, 100, 'image') for mid in mids],
+                  [], 1)
 
     repaired, skipped = repair_rotated_thumbs()
 
@@ -259,8 +259,9 @@ def test_repair_renames_rotated_thumbnails_only(library):
         assert _thumb_image(new, uid).size == (75, 150)
     assert _thumb_of(secret).endswith('.enc'), "private thumbnail left plaintext"
     assert _thumb_of(upright) == old[upright]
-    # Fingerprints of the re-rendered thumbnails are dropped for rehashing.
-    assert not set(mids) & fetch_hashed_ids('thumb', 1)
+    # Fingerprints come from the original files, so re-rendering a
+    # thumbnail keeps them.
+    assert set(mids) <= fetch_index_state(1)[0]
 
 
 def test_repair_is_idempotent(library):

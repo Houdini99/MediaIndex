@@ -1,9 +1,11 @@
 """Admin near-duplicate finder: hashing, matching, the scan job, and the
 two-step (quarantine → purge) resolve flow."""
 import io
+import json
 import os
+import subprocess
+import threading
 import time
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from PIL import Image
@@ -12,11 +14,11 @@ from werkzeug.security import generate_password_hash
 from app.admin import dupes
 from app.admin.format import human_size
 from app.config import Config
-from app.media import dupes_db
+from app.media import dupes_db, ffmpeg
 from app.media.db import insert_media, get_media_by_id
 from app.media.phash import (
-    ALGO_VER, hamming, hash_frame, hash_image_file, seq_distance,
-    similarity_pct,
+    ALGO_VER, hamming, hash_frame, hash_image_file, hash_video_frames,
+    is_flat, seq_distance, similarity_pct,
 )
 
 
@@ -83,18 +85,33 @@ def _add_media(uid, name, image, tags='', private=False, thumb_image=None):
         return cur.fetchone()[0]
 
 
-def _run_scan(uid, **overrides):
-    """Start a scan and wait for the worker thread to finish."""
-    params = dupes.normalize_params({'source': 'thumb', **overrides})
-    job_id, message = dupes.start_scan(params, uid)
-    assert job_id is not None, message
-    deadline = time.time() + 30
+def _wait_for_scan(timeout=30):
+    deadline = time.time() + timeout
     while time.time() < deadline:
         status = dupes.scan_status()
         if not status['running']:
             return status
         time.sleep(0.05)
     raise AssertionError('scan did not finish in time')
+
+
+def _run_scan(uid, **options):
+    """Start a scan and wait for it to finish."""
+    result = dupes.start_scan(dupes.scan_options(options), uid)
+    assert result['started'], result['message']
+    return _wait_for_scan()
+
+
+def _set_fingerprint(mid, phash, width=100, height=100, bytes_=100,
+                     ftype='image'):
+    """Overwrite one item's fingerprint with a hand-made single frame."""
+    dupes_db.store_results([(mid, [(phash, phash, phash)], width, height,
+                             bytes_, ftype)], [], ALGO_VER)
+
+
+def _bits(n, shift=0):
+    """A 64-bit value with `n` low bits set, shifted left by `shift`."""
+    return ((1 << n) - 1) << shift
 
 
 # ── Hashing ────────────────────────────────────────────────────────────────
@@ -126,6 +143,44 @@ def test_hash_image_file_reports_dimensions(tmp_path):
     assert len(frames) == 1 and (width, height) == (200, 100)
 
 
+def test_hash_image_file_reads_the_original_upright(tmp_path):
+    """A phone photo stored sideways with an EXIF rotation flag hashes like
+    the same photo saved upright, and reports its upright size."""
+    upright = _gradient((240, 320))
+    sideways = upright.transpose(Image.Transpose.ROTATE_90)   # 320x240 pixels
+    exif = Image.Exif()
+    exif[0x0112] = 6                                           # "rotate 90 CW"
+    flagged = tmp_path / 'flagged.jpg'
+    plain = tmp_path / 'plain.jpg'
+    sideways.save(flagged, format='JPEG', quality=92, exif=exif)
+    upright.save(plain, format='JPEG', quality=92)
+
+    frames_f, w, h = hash_image_file(str(flagged))
+    frames_p, _w, _h = hash_image_file(str(plain))
+    assert (w, h) == (240, 320)
+    assert hamming(frames_f[0][0], frames_p[0][0]) <= 4
+
+
+def test_large_jpeg_is_decoded_at_reduced_scale(tmp_path):
+    """Hashing only needs 32x32 pixels: a big JPEG must not be decoded at
+    full size, and the result must match a full decode."""
+    # Upscaled from a small picture, like a photo: smooth at full size.
+    # (_gradient at 2400px is a fine sawtooth that aliases on any shrink.)
+    big = _gradient((240, 180)).resize((2400, 1800), Image.Resampling.BICUBIC)
+    path = tmp_path / 'big.jpg'
+    big.save(path, format='JPEG', quality=90)
+    frames, w, h = hash_image_file(str(path))
+    assert (w, h) == (2400, 1800)
+    assert hamming(frames[0][0], hash_frame(big)[0]) <= 4
+
+
+def test_flat_frames_are_recognised():
+    assert is_flat(Image.new('RGB', (64, 64), (0, 0, 0)))
+    assert is_flat(Image.new('RGB', (64, 64), (32, 48, 32)))   # a placeholder
+    assert not is_flat(_gradient())
+    assert not is_flat(_checkers())
+
+
 def test_seq_distance_symmetric_and_containment():
     a, b, c = 0b1010, 0b1011, (1 << 63) | 0xFFFF
 
@@ -148,21 +203,31 @@ def test_similarity_pct_endpoints():
 # ── Parameters ─────────────────────────────────────────────────────────────
 def test_normalize_params_clamps_hostile_input():
     params = dupes.normalize_params({
-        'source': 'rm -rf', 'algo': 'sha256', 'threshold': '9999',
-        'types': 'image,exe', 'video_frames': '400', 'min_group': '-3',
-        'sort': 'drop table',
+        'algo': 'sha256', 'threshold': '9999', 'types': 'image,exe',
+        'min_group': '-3', 'sort': 'drop table',
     })
-    assert params['source'] == 'thumb'
     assert params['algo'] == 'phash'
     assert params['threshold'] == dupes.MAX_THRESHOLD
     assert params['types'] == ['image']
-    assert params['video_frames'] == 5
     assert params['min_group'] == 2
     assert params['sort'] == 'similarity'
 
 
 def test_normalize_params_empty_types_means_all():
     assert dupes.normalize_params({})['types'] == list(dupes.TYPES)
+
+
+def test_scan_options_default_to_new_items_only():
+    assert dupes.scan_options({}) == {'rehash': False, 'retry_failed': False}
+    assert dupes.scan_options({'rehash': True, 'retry_failed': 'on'}) == {
+        'rehash': True, 'retry_failed': True}
+
+
+def test_presets_stay_inside_the_slider_range():
+    bits = [b for _label, b in dupes.PRESETS]
+    assert bits == sorted(bits)
+    assert all(0 <= b <= dupes.MAX_THRESHOLD for b in bits)
+    assert dupes.DEFAULT_THRESHOLD in bits
 
 
 # ── Keeper heuristic ───────────────────────────────────────────────────────
@@ -187,9 +252,21 @@ def test_scan_fingerprints_public_media(app, admin):
 
     status = _run_scan(uid)
     assert status['state'] == 'done'
-    assert status['hashed'] == 2
-    assert status['failed'] == 0
+    assert (status['hashed'], status['failed'], status['total']) == (2, 0, 2)
+    assert status['percent'] == 100.0
     assert dupes_db.coverage_stats(ALGO_VER)['hashed'] == 2
+
+
+def test_scan_reads_the_original_not_the_thumbnail(app, admin):
+    """Two different pictures whose thumbnails are both the placeholder
+    must not match: the old thumbnail source grouped every placeholder."""
+    uid = admin[0]
+    placeholder = Image.new('RGB', (150, 150), (32, 48, 32))
+    a = _add_media(uid, 'a', _gradient(), thumb_image=placeholder)
+    b = _add_media(uid, 'b', _checkers(), thumb_image=placeholder)
+    _run_scan(uid)
+    groups = dupes.find_groups(dupes.normalize_params({}))['groups']
+    assert not any({a, b} <= set(g['ids']) for g in groups)
 
 
 def test_scan_skips_private_media_entirely(app, admin):
@@ -204,27 +281,82 @@ def test_scan_skips_private_media_entirely(app, admin):
     assert private_id not in meta
 
 
-def test_second_scan_skips_everything_already_indexed(app, admin):
+def test_a_second_scan_has_nothing_to_do(app, admin):
     uid = admin[0]
     _add_media(uid, 'one', _gradient())
     assert _run_scan(uid)['hashed'] == 1
 
-    again = _run_scan(uid)
-    assert again['hashed'] == 0
-    assert again['skipped'] == 1
+    again = dupes.start_scan(dupes.scan_options({}), uid)
+    assert (again['started'], again['reason']) == (False, 'nothing')
 
 
-def test_rehash_reindexes_from_scratch(app, admin):
+def test_progress_counts_only_the_items_still_to_do(app, admin):
+    """Items fingerprinted earlier are not part of the bar: counting them
+    made it leap to 90% and then crawl, with a wrong ETA."""
+    uid = admin[0]
+    for i in range(3):
+        _add_media(uid, f'old{i}', _gradient(shift=i * 40))
+    _run_scan(uid)
+    _add_media(uid, 'new', _checkers())
+
+    status = _run_scan(uid)
+    assert (status['total'], status['processed'], status['hashed']) == (1, 1, 1)
+    assert status['skipped'] == 3
+
+
+def test_stills_are_fingerprinted_before_videos(app, admin):
+    uid = admin[0]
+    video = _add_media(uid, 'clip', _gradient())
+    from app.db_utils import db_conn
+    with db_conn() as conn:
+        conn.execute("UPDATE media.media SET ftype='video' WHERE id=%s", (video,))
+    still = _add_media(uid, 'still', _checkers())
+    todo, up_to_date = dupes.plan_scan(dupes.scan_options({}))
+    assert [r.id for r in todo] == [still, video]
+    assert up_to_date == 0
+
+
+def test_rehash_redoes_everything(app, admin):
     uid = admin[0]
     _add_media(uid, 'one', _gradient())
     _run_scan(uid)
-    assert _run_scan(uid, rehash='1')['hashed'] == 1
+    status = _run_scan(uid, rehash='1')
+    assert (status['hashed'], status['skipped']) == (1, 0)
+
+
+def test_a_cancelled_rehash_keeps_the_index(app, admin, monkeypatch):
+    """"Rescan everything" used to wipe the index before it started, so
+    stopping it — or starting it while another scan ran — left most of
+    the library unfingerprinted. Now each item keeps its fingerprint until
+    its new one is written."""
+    uid = admin[0]
+    for i in range(3):
+        _add_media(uid, f'pic{i}', _gradient(shift=i * 40))
+    _run_scan(uid)
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow(row, keepalive=None):
+        entered.set()
+        while keepalive is None or keepalive():
+            if release.wait(0.05):
+                break
+        raise ffmpeg.Cancelled()
+
+    monkeypatch.setattr(dupes, '_fingerprint', slow)
+    assert dupes.start_scan(dupes.scan_options({'rehash': '1'}), uid)['started']
+    assert entered.wait(5)
+    assert dupes.cancel_scan()
+    status = _wait_for_scan()
+    release.set()
+    assert status['state'] == 'cancelled'
+    assert dupes_db.coverage_stats(ALGO_VER)['hashed'] == 3
 
 
 def test_missing_file_is_recorded_as_an_error_not_a_crash(app, admin):
     uid = admin[0]
     mid = _add_media(uid, 'gone', _gradient())
-    os.remove(os.path.join(Config.THUMB_FOLDER, 'gone_t.png'))
+    os.remove(os.path.join(Config.UPLOAD_FOLDER, 'gone.png'))
 
     status = _run_scan(uid)
     assert status['state'] == 'done'
@@ -232,11 +364,29 @@ def test_missing_file_is_recorded_as_an_error_not_a_crash(app, admin):
     assert [row[0] for row in dupes_db.fetch_hash_errors(ALGO_VER)] == [mid]
 
 
+def test_failed_items_are_skipped_until_retried(app, admin):
+    uid = admin[0]
+    mid = _add_media(uid, 'flaky', _gradient())
+    path = os.path.join(Config.UPLOAD_FOLDER, 'flaky.png')
+    os.rename(path, path + '.away')
+    _run_scan(uid)
+    os.rename(path + '.away', path)
+
+    assert dupes.start_scan(dupes.scan_options({}), uid)['reason'] == 'nothing'
+    status = _run_scan(uid, retry_failed='1')
+    assert (status['hashed'], status['failed']) == (1, 0)
+    assert dupes_db.fetch_hash_errors(ALGO_VER) == []
+    assert mid in dupes_db.fetch_index_state(ALGO_VER)[0]
+
+
 def test_only_one_scan_runs_at_a_time(app, admin):
     uid = admin[0]
     first = dupes_db.claim_job('{}', 1, uid)
     assert first is not None
     assert dupes_db.claim_job('{}', 1, uid) is None
+    _add_media(uid, 'one', _gradient())
+    busy = dupes.start_scan(dupes.scan_options({}), uid)
+    assert (busy['started'], busy['reason']) == (False, 'busy')
     dupes_db.finish_job(first, 'done')
     assert dupes_db.claim_job('{}', 1, uid) is not None
 
@@ -249,6 +399,33 @@ def test_cancel_stops_a_running_scan(app, admin):
     assert dupes_db.update_job_progress(job_id, 1, 1, 0, 0) is False
 
 
+def test_status_shows_what_a_running_scan_is_doing(app, admin, monkeypatch):
+    uid = admin[0]
+    mid = _add_media(uid, 'busy', _gradient())
+    entered, release = threading.Event(), threading.Event()
+    real = dupes._fingerprint
+
+    def held(row, keepalive=None):
+        entered.set()
+        release.wait(10)
+        return real(row, keepalive)
+
+    monkeypatch.setattr(dupes, '_fingerprint', held)
+    assert dupes.start_scan(dupes.scan_options({}), uid)['started']
+    assert entered.wait(5)
+    time.sleep(dupes._BEAT * 1.5)         # let a heartbeat publish it
+    try:
+        status = dupes.scan_status()
+        assert status['running'] and not status['stalled']
+        assert status['phase'] == 'stills'
+        assert status['todo'] == {'still': 1, 'video': 0}
+        assert [c['id'] for c in status['current']] == [mid]
+        assert status['eta'] is not None
+    finally:
+        release.set()
+    assert _wait_for_scan()['hashed'] == 1
+
+
 def test_a_broken_item_does_not_end_the_run(app, admin, monkeypatch):
     """One unreadable file must be recorded and stepped over — the failure
     that wedged the first production scan."""
@@ -258,10 +435,10 @@ def test_a_broken_item_does_not_end_the_run(app, admin, monkeypatch):
 
     real = dupes._fingerprint
 
-    def explode(row, params, keepalive=None):
-        if row[0] == bad:
-            raise RuntimeError('MoviePy error: failed to read the first frame')
-        return real(row, params, keepalive)
+    def explode(row, keepalive=None):
+        if row.id == bad:
+            raise RuntimeError('decoder error: failed to read the first frame')
+        return real(row, keepalive)
 
     monkeypatch.setattr(dupes, '_fingerprint', explode)
     status = _run_scan(uid)
@@ -270,8 +447,34 @@ def test_a_broken_item_does_not_end_the_run(app, admin, monkeypatch):
     assert [row[0] for row in dupes_db.fetch_hash_errors(ALGO_VER)] == [bad]
 
 
-def test_a_crashing_worker_still_closes_out_its_job(app, admin, monkeypatch):
-    """However the worker dies, the job must not be left 'running' — that
+def test_a_stuck_item_is_written_off_and_the_scan_finishes(app, admin, monkeypatch):
+    uid = admin[0]
+    _add_media(uid, 'good', _gradient())
+    stuck = _add_media(uid, 'stuck', _checkers())
+    release = threading.Event()
+    real = dupes._fingerprint
+
+    def hang(row, keepalive=None):
+        if row.id == stuck:
+            release.wait(30)              # a decode that ignores its deadline
+        return real(row, keepalive)
+
+    monkeypatch.setattr(dupes, '_fingerprint', hang)
+    monkeypatch.setattr(Config, 'DUPE_ITEM_TIMEOUT', 0.5)
+    monkeypatch.setattr(dupes, '_STUCK_GRACE', 0.5)
+    try:
+        status = _run_scan(uid)
+    finally:
+        release.set()
+    assert status['state'] == 'done'
+    assert (status['hashed'], status['failed']) == (1, 1)
+    errors = dupes_db.fetch_hash_errors(ALGO_VER)
+    assert [row[0] for row in errors] == [stuck]
+    assert 'stopped responding' in errors[0][3]
+
+
+def test_a_crashing_scan_still_closes_out_its_job(app, admin, monkeypatch):
+    """However the scan dies, the job must not be left 'running' — that
     holds the single-runner slot and freezes the UI forever."""
     uid = admin[0]
     _add_media(uid, 'one', _gradient())
@@ -279,11 +482,22 @@ def test_a_crashing_worker_still_closes_out_its_job(app, admin, monkeypatch):
     def boom(*_a, **_kw):
         raise RuntimeError('database went away')
 
-    monkeypatch.setattr(dupes_db, 'fetch_hashed_ids', boom)
+    monkeypatch.setattr(dupes_db, 'store_results', boom)
     status = _run_scan(uid)
     assert status['state'] == 'error'
     assert 'database went away' in (status['error'] or '')
     assert dupes_db.fetch_running_job() is None
+
+
+def test_results_for_an_item_deleted_mid_scan_do_not_sink_the_batch(app, admin):
+    uid = admin[0]
+    keep = _add_media(uid, 'keep', _gradient())
+    dupes_db.store_results(
+        [(keep, [(1, 2, 3)], 10, 10, 100, 'image'),
+         (999_999, [(4, 5, 6)], 10, 10, 100, 'image')],
+        [(999_998, 'image', 'gone')], ALGO_VER)
+    ok, failed = dupes_db.fetch_index_state(ALGO_VER)
+    assert ok == {keep} and failed == set()
 
 
 def test_cancel_closes_out_a_worker_that_has_stopped_responding(app, admin):
@@ -304,6 +518,18 @@ def test_cancel_closes_out_a_worker_that_has_stopped_responding(app, admin):
     assert dupes_db.fetch_last_job()['state'] == 'cancelled'
 
 
+def test_a_quiet_scan_is_flagged_as_stalled(app, admin):
+    from app.db_utils import db_conn, db_now
+    from datetime import timedelta
+    uid = admin[0]
+    job_id = dupes_db.claim_job('{}', 10, uid)
+    with db_conn() as conn:
+        conn.execute("UPDATE media.dupe_job SET heartbeat=%s WHERE id=%s",
+                     (db_now() - timedelta(seconds=30), job_id))
+    status = dupes.scan_status()
+    assert status['running'] and status['stalled']
+
+
 def test_stale_job_is_reaped(app, admin):
     from datetime import timedelta
     uid = admin[0]
@@ -317,48 +543,69 @@ def test_stale_job_is_reaped(app, admin):
 
 # ── Video decoding ─────────────────────────────────────────────────────────
 # Videos are fingerprinted through ffmpeg subprocesses that are killed at a
-# deadline or on cancel, so a wedged decoder can never hang the scan thread.
-def test_video_decode_returns_the_decoder_result(monkeypatch):
-    monkeypatch.setattr(dupes, 'hash_video_frames',
-                        lambda path, count, timeout, keepalive:
-                        ([(1, 2, 3), (4, 5, 6)], 640, 480))
-    frames, width, height = dupes._hash_video('x.mp4', 2, 10)
-    assert frames == [(1, 2, 3), (4, 5, 6)]
-    assert (width, height) == (640, 480)
-
-
-def test_video_decode_failure_propagates(monkeypatch):
-    def broken(path, count, timeout, keepalive):
-        raise ValueError('file is corrupted')
-
-    monkeypatch.setattr(dupes, 'hash_video_frames', broken)
-    with pytest.raises(ValueError, match='file is corrupted'):
-        dupes._hash_video('x.mp4', 2, 10)
-
-
+# deadline or on cancel, so a wedged decoder can never hang a scan worker.
 def test_a_hung_decoder_is_killed(app, hanging_ffmpeg):
     started = time.time()
     with pytest.raises(TimeoutError):
-        dupes._hash_video('x.mp4', 2, timeout=1)
+        hash_video_frames('x.mp4', 2, timeout=1)
     assert time.time() - started < 15
 
 
 def test_cancel_interrupts_a_slow_video(app, hanging_ffmpeg):
     started = time.time()
-    with pytest.raises(dupes.ScanCancelled):
-        dupes._hash_video('x.mp4', 2, timeout=60, keepalive=lambda: False)
+    with pytest.raises(ffmpeg.Cancelled):
+        hash_video_frames('x.mp4', 2, timeout=60, keepalive=lambda: False)
     assert time.time() - started < 15
 
 
 def test_a_real_video_is_fingerprinted(app, sample_video):
-    frames, width, height = dupes._hash_video(sample_video, 3, timeout=60)
+    frames, width, height = hash_video_frames(sample_video, 3, timeout=60)
     assert len(frames) == 3 and (width, height) == (320, 240)
     assert all(len(f) == 3 for f in frames)
 
 
+def test_probe_reports_the_displayed_size(monkeypatch):
+    """A clip stored landscape with a 90° rotation flag is portrait."""
+    out = {'streams': [{'width': 1920, 'height': 1080,
+                        'side_data_list': [{'rotation': -90}]}],
+           'format': {'duration': '12.5'}}
+    monkeypatch.setattr(ffmpeg, 'run', lambda *a, **kw: json.dumps(out).encode())
+    assert ffmpeg.probe('x.mp4', 5) == {'duration': 12.5, 'width': 1080,
+                                        'height': 1920}
+
+    out = {'streams': [{'width': 640, 'height': 480}], 'format': {'duration': 'N/A'}}
+    assert ffmpeg.probe('x.mp4', 5) == {'duration': None, 'width': 640,
+                                        'height': 480}
+
+
+def test_black_video_frames_are_dropped(app, sample_video, tmp_path):
+    """A fade to black hashes like every other fade to black: those frames
+    matched unrelated clips, so they are not fingerprinted."""
+    path = tmp_path / 'fade.mp4'
+    subprocess.run(
+        ['ffmpeg', '-v', 'error', '-f', 'lavfi',
+         '-i', 'testsrc=duration=2:size=320x240:rate=25',
+         '-f', 'lavfi', '-i', 'color=black:duration=2:size=320x240:rate=25',
+         '-filter_complex', '[0:v][1:v]concat=n=2:v=1[v]', '-map', '[v]',
+         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(path)],
+        check=True, timeout=60)
+    frames, _w, _h = hash_video_frames(str(path), 4, timeout=60)
+    assert len(frames) == 2               # 0.8s and 1.6s; 2.4s and 3.2s are black
+
+    blank = tmp_path / 'blank.mp4'
+    subprocess.run(
+        ['ffmpeg', '-v', 'error', '-f', 'lavfi',
+         '-i', 'color=black:duration=2:size=320x240:rate=25',
+         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(blank)],
+        check=True, timeout=60)
+    frames, _w, _h = hash_video_frames(str(blank), 3, timeout=60)
+    assert len(frames) == 3               # a blank clip is still fingerprinted
+
+
 # ── Grouping ───────────────────────────────────────────────────────────────
 def _scan_and_group(uid, **params):
-    _run_scan(uid)
+    if dupes.start_scan(dupes.scan_options({}), uid)['started']:
+        _wait_for_scan()
     return dupes.find_groups(dupes.normalize_params(params))
 
 
@@ -380,6 +627,41 @@ def test_near_duplicates_are_grouped_and_dissimilar_media_is_not(app, admin):
     assert c not in group['ids']
     assert group['similarity'] >= 90
     assert result['stats']['redundant'] == 1
+
+
+def test_items_carry_their_match_against_the_keeper(app, admin):
+    uid = admin[0]
+    a = _add_media(uid, 'a', _gradient())
+    b = _add_media(uid, 'b', _gradient())
+    _run_scan(uid)
+    _set_fingerprint(a, 0, width=200)
+    _set_fingerprint(b, _bits(3))
+    group = dupes.find_groups(dupes.normalize_params({}))['groups'][0]
+    by_id = {it['id']: it for it in group['items']}
+    assert group['keeper_id'] == a and by_id[a]['suggested']
+    assert by_id[b]['similarity'] == similarity_pct(3)
+    assert group['similarity'] == similarity_pct(3)
+
+
+def test_a_chain_of_matches_is_not_one_group(app, admin):
+    """A looks like B and B like C, but A and C are 14 bits apart. Grouping
+    whole chains would have offered C as a duplicate of A, and resolving
+    would have quarantined it."""
+    uid = admin[0]
+    a = _add_media(uid, 'a', _gradient())
+    b = _add_media(uid, 'b', _gradient())
+    c = _add_media(uid, 'c', _gradient())
+    _run_scan(uid)
+    _set_fingerprint(a, 0, width=400)                      # the best copy
+    _set_fingerprint(b, _bits(7))                          # 7 from A
+    _set_fingerprint(c, _bits(7) | _bits(7, shift=7))      # 7 from B, 14 from A
+    groups = dupes.find_groups(dupes.normalize_params({}))['groups']
+    assert [g['ids'] for g in groups] == [sorted([a, b])]
+
+    # With B as the best copy, both A and C match it directly.
+    _set_fingerprint(b, _bits(7), width=800)
+    groups = dupes.find_groups(dupes.normalize_params({}))['groups']
+    assert [(g['ids'], g['keeper_id']) for g in groups] == [(sorted([a, b, c]), b)]
 
 
 def test_dismissed_pair_disappears_from_the_grouping(app, admin):
@@ -520,7 +802,8 @@ def test_resolve_all_dry_run_changes_nothing(app, admin):
 
 # ── Routes ─────────────────────────────────────────────────────────────────
 _JSON_GET = ('/admin/duplicates', '/admin/duplicates/status',
-             '/admin/duplicates/groups', '/admin/duplicates/export.csv')
+             '/admin/duplicates/groups', '/admin/duplicates/panels',
+             '/admin/duplicates/export.csv')
 _POSTS = ('/admin/duplicates/scan', '/admin/duplicates/cancel',
           '/admin/duplicates/resolve', '/admin/duplicates/resolve-all',
           '/admin/duplicates/dismiss', '/admin/duplicates/undismiss',
@@ -567,31 +850,33 @@ def test_page_renders_and_groups_endpoint_answers(admin_client, admin):
 
 def test_scan_route_starts_a_job_and_status_reports_it(admin_client, admin):
     _add_media(admin[0], 'a', _gradient())
-    resp = admin_client.post('/admin/duplicates/scan',
-                             data={'source': 'thumb', 'types': ['image']})
+    resp = admin_client.post('/admin/duplicates/scan', data={})
     assert resp.status_code == 302
-    deadline = time.time() + 30
-    while time.time() < deadline and dupes.scan_status()['running']:
-        time.sleep(0.05)
+    _wait_for_scan()
     status = admin_client.get('/admin/duplicates/status').get_json()
     assert status['state'] == 'done' and status['coverage']['hashed'] == 1
 
 
-def test_scan_route_reads_every_ticked_type_and_keeps_the_view(admin_client, monkeypatch):
-    started = []
-    monkeypatch.setattr(dupes, 'start_scan',
-                        lambda params, uid: started.append(params) or (None, 'busy'))
-    resp = admin_client.post('/admin/duplicates/scan', data={
-        'source': 'file', 'types': ['image', 'video'], 'threshold': '5',
-        'min_group': '3', 'sort': 'size', 'video_frames': '9', 'algo': 'dhash',
-        'rehash': '1'})
+def test_scan_route_answers_the_page_in_json(admin_client, admin):
+    _add_media(admin[0], 'a', _gradient())
+    payload = admin_client.post('/admin/duplicates/scan', json={}).get_json()
+    assert payload['started'] is True and payload['status']['running'] in (True, False)
+    _wait_for_scan()
 
-    assert started[0]['types'] == ['image', 'video'] and started[0]['rehash'] is True
-    assert not started[0]['cross_uploader_only']
-    query = parse_qs(urlsplit(resp.headers['Location']).query)
-    assert query == {'source': ['file'], 'algo': ['dhash'], 'threshold': ['5'],
-                     'video_frames': ['9'], 'min_group': ['3'], 'sort': ['size'],
-                     'types': ['image,video']}
+    again = admin_client.post('/admin/duplicates/scan', json={})
+    assert again.status_code == 200
+    assert again.get_json()['reason'] == 'nothing'
+
+
+def test_scan_route_passes_the_options_through(admin_client, monkeypatch):
+    started = []
+    monkeypatch.setattr(dupes, 'start_scan', lambda options, uid: started.append(options) or {
+        'started': False, 'reason': 'busy', 'job_id': None, 'message': 'busy'})
+    resp = admin_client.post('/admin/duplicates/scan',
+                             data={'rehash': '1', 'retry_failed': '1'})
+    assert started == [{'rehash': True, 'retry_failed': True}]
+    assert resp.status_code == 302
+    assert admin_client.post('/admin/duplicates/scan', json={}).status_code == 409
 
 
 def test_the_groups_view_reads_the_query_string_as_is(admin_client, monkeypatch):
@@ -600,9 +885,67 @@ def test_the_groups_view_reads_the_query_string_as_is(admin_client, monkeypatch)
     monkeypatch.setattr(dupes, 'find_groups',
                         lambda params: seen.append(params) or real(params))
     admin_client.get('/admin/duplicates/groups?threshold=3&types=gif,video'
-                     '&cross_uploader_only=on&page=2&rehash=1')
+                     '&cross_uploader_only=on&page=2')
     assert seen[0]['threshold'] == 3 and seen[0]['types'] == ['gif', 'video']
     assert seen[0]['cross_uploader_only'] is True
+
+
+def test_panels_render_the_side_sections(admin_client, admin):
+    uid = admin[0]
+    keeper = _add_media(uid, 'a', _gradient())
+    loser = _add_media(uid, 'b', _gradient())
+    _run_scan(uid)
+    dupes.quarantine_group(keeper, [loser], False, uid)
+    data = admin_client.get('/admin/duplicates/panels').get_json()
+    assert data['quarantine_count'] == 1
+    assert f'#{loser}' in data['quarantine']
+    assert 'Not duplicates' in data['dismissed']
+    assert data['errors'].strip() == '' and data['failed'] == 0
+
+
+def test_undo_restores_a_resolved_group_in_json(admin_client, admin):
+    uid = admin[0]
+    keeper = _add_media(uid, 'a', _gradient())
+    loser = _add_media(uid, 'b', _gradient())
+    _run_scan(uid)
+    resp = admin_client.post('/admin/duplicates/resolve',
+                             json={'keep_id': keeper, 'ids': [keeper, loser]})
+    assert resp.get_json()['quarantined'] == 1
+    undo = admin_client.post('/admin/duplicates/quarantine/restore',
+                             json={'ids': [loser]})
+    assert undo.get_json() == {'restored': 1}
+    assert dupes_db.quarantined_ids() == set()
+    assert admin_client.post('/admin/duplicates/quarantine/restore',
+                             json={'ids': []}).status_code == 400
+
+
+def test_undo_also_takes_back_the_merged_tags(admin_client, admin):
+    uid = admin[0]
+    keeper = _add_media(uid, 'a', _gradient(), tags='keeper')
+    loser = _add_media(uid, 'b', _gradient(), tags='extra')
+    _run_scan(uid)
+    keeper_before = get_media_by_id(keeper)['tags']
+    resp = admin_client.post('/admin/duplicates/resolve', json={
+        'keep_id': keeper, 'ids': [keeper, loser], 'merge_tags': True}).get_json()
+    assert 'extra' in resp['merged_tags']
+    assert 'extra' in get_media_by_id(keeper)['tags'].split(',')
+
+    admin_client.post('/admin/duplicates/quarantine/restore', json={
+        'ids': [loser], 'keep_id': keeper, 'merged_tags': resp['merged_tags']})
+    assert get_media_by_id(keeper)['tags'] == keeper_before
+    assert 'extra' in get_media_by_id(loser)['tags'].split(',')
+
+
+def test_undo_brings_back_a_dismissed_group_in_json(admin_client, admin):
+    uid = admin[0]
+    a = _add_media(uid, 'a', _gradient())
+    b = _add_media(uid, 'b', _gradient())
+    c = _add_media(uid, 'c', _gradient())
+    admin_client.post('/admin/duplicates/dismiss', json={'ids': [a, b, c]})
+    assert len(dupes_db.fetch_dismissed_pairs()) == 3
+    undo = admin_client.post('/admin/duplicates/undismiss', json={'ids': [a, b, c]})
+    assert undo.get_json() == {'restored': 3}
+    assert dupes_db.fetch_dismissed_pairs() == set()
 
 
 def test_resolve_route_validates_its_body(admin_client):

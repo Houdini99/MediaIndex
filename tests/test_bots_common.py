@@ -54,12 +54,18 @@ def test_both_bots_keep_their_session_in_the_shared_downloader(downloader):
 
 def test_redirects_are_followed_in_one_place():
     """Every hop has to pass require_public. A second hand-written redirect
-    loop is a second place to forget it: use sniff.follow_public."""
-    loops = [str(path.relative_to(REPO))
-             for pkg in ('bots_common', 'discord_bot', 'telegram_bot')
-             for path in sorted((REPO / pkg).glob('*.py'))
-             if 'allow_redirects=False' in path.read_text()]
+    loop is a second place to forget it: use sniff.follow_public.
+
+    The Real-Debrid client turns redirects off too, but to follow none:
+    its token goes to Real-Debrid's API and nowhere else."""
+    no_follow = [path for pkg in ('bots_common', 'discord_bot', 'telegram_bot')
+                 for path in sorted((REPO / pkg).glob('*.py'))
+                 if 'allow_redirects=False' in path.read_text()]
+    loops = [str(path.relative_to(REPO)) for path in no_follow
+             if 'Location' in path.read_text()]
     assert loops == ['bots_common/sniff.py']
+    assert [str(path.relative_to(REPO)) for path in no_follow] == [
+        'bots_common/realdebrid.py', 'bots_common/sniff.py']
 
 
 @pytest.mark.parametrize('client', [discord_index.IndexClient,

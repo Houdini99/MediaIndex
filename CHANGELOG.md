@@ -6,6 +6,43 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-09
+
+The bots download MEGA files and folders, through Real-Debrid when you
+have an account (always over Cloudflare WARP), and Filester files. A link
+sent again downloads only what is new, a Discord retry only what failed,
+and both bots can be told to stop. The Telegram bot retries failed items
+and no longer makes everyone wait for one user's download. The duplicate
+finder is reworked: about three times faster, with live progress, groups
+that only hold real copies of the kept item, and resolving in place with
+Undo.
+
+### Upgrading from 1.5.0
+
+- Back up the database. On startup the web app adds the
+  `media.media_source` table and a `detail` column to `media.dupe_job`.
+  Nothing existing changes.
+- Rebuild every image with `./build.sh --pull --no-cache`, so the
+  security updates below are included. This now also builds the new WARP
+  proxy image, `index-warp`. The bots now install `cryptography` to
+  decrypt MEGA files.
+- Add the `warp` service, the `warp` network and the `warp_data` volume
+  from `docker-compose.yml.example`. Also add the `warp` network,
+  `depends_on: warp` and `REAL_DEBRID_PROXY` to both bots.
+- To use Real-Debrid, set `REAL_DEBRID_API_KEY` in the stack environment
+  and in both bot services.
+- Optional: the `TELEGRAM_INGEST_RETRY*` lines for the Telegram bot from
+  `docker-compose.yml.example`. Without them the defaults apply (retries
+  on).
+- Optional: `TELEGRAM_YTDLP_MAX_PROBES` and `TELEGRAM_YTDLP_PROBE_TIMEOUT`
+  for the Telegram bot from `docker-compose.yml.example`. Without them the
+  defaults apply (4 pages per message, 45 seconds each).
+- Deploy the web app before the bots, or the bots skip nothing until it
+  is updated.
+- Run **Scan** once on Admin → Duplicates. Fingerprints are computed
+  differently now, so the existing index no longer counts. A library of
+  4,000 items takes about 5 minutes.
+
 ### Added
 
 - Both bots download Filester files (`filester.gg/d/…` and
@@ -14,6 +51,165 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Filester's API for the file the way its Download button does, with a
   fresh download token right before each download. See
   [Link downloads](docs/link-downloads.md#filester).
+- Both bots download MEGA links: single files, and whole folders
+  including their sub-folders (`mega.nz/file/…`, `mega.nz/folder/…`,
+  and the older `#!` and `#F!` forms). A folder counts against
+  `*_ALBUM_MAX_FILES` the same way a Bunkr album does: on Discord it gets
+  one status message, and its files are taken folder by folder, each
+  folder's own files first. MEGA encrypts names and files with the key
+  after the `#`. When a link comes without its key, the bot asks for it
+  (Discord reacts 🔑 and waits 15 minutes for the key as your next
+  message or as a reply; Telegram keeps the link like an untagged item,
+  for `TELEGRAM_PENDING_TTL`, and lists it in `/pending`),
+  checks the key against MEGA, and then downloads. A wrong key gets
+  "That key doesn't open …" and the bot keeps waiting. Each file's
+  checksum is verified after the download. See
+  [Link downloads](docs/link-downloads.md#mega).
+- New optional `REAL_DEBRID_API_KEY` for both bots. With it, MEGA
+  downloads go through Real-Debrid first, so MEGA's transfer quota for
+  free users doesn't apply. Real-Debrid refuses server addresses, so the
+  bots only ever reach it through Cloudflare WARP: the API and every
+  download link, with no fallback to the server's own address. When
+  Real-Debrid can't help, the bot logs why, leaves it alone for a while,
+  and downloads straight from MEGA. That covers a refused account, a WARP
+  proxy that isn't connected, and a tunnel that is down. The startup line
+  says which mode is active. A file that MEGA's quota stops is answered
+  with ⏳ and a hint to try again later, and Discord retries it on its
+  own. See [Link downloads](docs/link-downloads.md#real-debrid-through-cloudflare-warp).
+- New `warp` service (`index-warp`, built from `warp/Dockerfile`): an
+  HTTP proxy for the bots' Real-Debrid traffic whose only way out is a
+  Cloudflare WARP tunnel. The tunnel runs in user space (wgcf and
+  wireproxy), with no network interface, route, capability or firewall
+  rule, so the rest of the server's traffic is untouched. It sits on its
+  own network with the two bots and publishes no port. Before using
+  Real-Debrid, a bot asks Cloudflare through the proxy whether the
+  request arrived through WARP, and every 5 minutes after that. The new
+  `REAL_DEBRID_PROXY` (`http://warp:8080` in the compose file) points the
+  bots at it. Without it, Real-Debrid stays off.
+- Discord bot: react 🛑 to your message, or delete it, to stop what the
+  bot is doing for it. That stops the downloads still running (a MEGA
+  folder or Bunkr album stops at the file it is on, a video download
+  within a few seconds), its queued retry, a forward waiting for its
+  tags, and MEGA links waiting for their key. Files already in the index
+  stay. In the ingest channel, the sender or someone allowed to delete
+  messages may stop it. Before, the only way to stop a 500-file MEGA
+  folder was to stop the bot. See
+  [Stopping an ingest](docs/discord-bot.md#stopping-an-ingest).
+- Telegram bot: items that fail for a reason that may pass are tried
+  again later, the way Discord does it: a network error, a server error
+  from the site, MEGA's transfer quota, Telegram not handing over the
+  file, or the index restarting. Only the failed items are retried, up to
+  5 times with growing waits, and the queue survives a restart. Before,
+  the bot said "send it again later" and dropped the item. New
+  `TELEGRAM_INGEST_RETRY*` variables. See
+  [Retries and /stop](docs/telegram-bot.md#retries-and-stop).
+- Telegram bot: `/stop` stops the running download, the messages waiting
+  their turn, an album still arriving, and your queued retries. Files
+  already in the index stay.
+- The index remembers which link each file came from, so a MEGA folder,
+  Bunkr album or file link sent again downloads only what is new. Before,
+  both bots downloaded every file again, and the index discarded each one
+  as a duplicate. The skipped files are counted in Discord's status
+  message, or named in one Telegram reply, without downloading anything.
+  The index stores a hash of the link's id (never the link or its MEGA
+  key) in the new `media.media_source` table. Files indexed earlier pick
+  up their link the next time they are sent. New `source` upload field
+  and `POST /api/sources/known` bot endpoint. See
+  [Links sent again](docs/link-downloads.md#links-sent-again).
+
+### Changed
+
+- Telegram bot: messages are handled as they arrive instead of strictly
+  one at a time for everybody. Each sender's messages still go in order,
+  but another user's 500-file folder no longer holds you up, and commands
+  such as `/pending` and `/stop` answer in the middle of a long download.
+  Before, the bot read nothing else, from anyone, until the download
+  finished.
+- The duplicate finder (Admin → Duplicates) is reworked to be faster and
+  simpler. See [Duplicate finder](docs/admin.md#duplicate-finder).
+  - Scans run about three times faster. A few items are fingerprinted at
+    the same time, photos are read at reduced size, and video frames are
+    shrunk by the decoder. A full scan of 4,000 items takes about 5
+    minutes instead of 16. Photos and GIFs go first, so most of the
+    library can be compared within the first minute.
+  - One **Scan** button scans only what isn't fingerprinted yet, so later
+    scans take seconds. The *hash source*, *frames per video* and *media
+    types* scan settings are gone. Photos are always read from the
+    original file. Every scan covers all types, and *Show* filters the
+    results.
+  - The progress panel updates every second. It shows photos and videos
+    done out of those left to do, items per second, the time left, and
+    the videos being worked on. When the scan ends it says how it ended.
+    Starting and stopping a scan no longer reloads the page.
+  - Choose how alike copies must be with *Exact copies*, *Strict*,
+    *Balanced* or *Loose*. The fingerprint, the exact bit distance and
+    the minimum group size are under **Advanced**.
+  - Resolving a group or marking it *Not duplicates* happens in place,
+    with an **Undo** that also takes back the tags copied to the kept
+    copy. The counters, the quarantine and the other lists update without
+    a reload. **Resolve all** no longer reloads the page either.
+  - Each copy shows how closely it matches the best copy, and the best
+    resolution and file size in a group are highlighted.
+  - Items that could not be read can be tried again with **Try these
+    again**.
+
+### Fixed
+
+- Both bots download the video from a page with its own video player
+  (an HTML5 `<video>` tag) that no yt-dlp site extractor knows, such as
+  a WordPress video post. The Discord bot answered "no video behind that
+  link": yt-dlp's generic extractor found the video, but reports no
+  codec or resolution for it, and the bot only counted a video that had
+  both. The Telegram bot didn't check such pages at all and answered
+  "I can't download anything from that". It now checks them the way the
+  Discord bot does, when the link arrives, at most
+  `TELEGRAM_YTDLP_MAX_PROBES` per message. A video from such a page is
+  tagged with the site's address (`example.com`) instead of
+  `html5mediaembed` or `generic`. See
+  [Link downloads](docs/link-downloads.md#how-a-link-is-handled).
+- Discord bot: a retry downloads only what failed. It used to handle the
+  whole message again, so one network error near the end of a 500-file
+  MEGA folder sent all 500 files through the download again, only for the
+  index to answer "already indexed" for each. The retry now remembers
+  which files already settled, as short hashes rather than the links, and
+  skips them. The folder's status message says how many it skipped and
+  counts on from there. A network error now also says whether the
+  download or the upload to the index failed, and the log has the error's
+  text. See [Retries](docs/discord-bot.md#retries).
+- Duplicate finder: **Rehash everything** emptied the fingerprint index
+  before it started. Stopping it, or starting it while another scan was
+  running, left most of the library unfingerprinted. Now each item keeps
+  its fingerprint until its new one is written.
+- Duplicate finder: the progress bar counted items that were already
+  fingerprinted. It jumped to 90% at once, then crawled, with a wrong time
+  left. When the scan finished or was stopped, the bar disappeared
+  without a word. It now counts only the items still to do and reports
+  how each scan ended.
+- Duplicate finder: a group could hold copies that don't look like the
+  copy being kept. When A looked like B and B like C, all three were
+  grouped even if A and C looked nothing alike, and **Resolve all** moved C
+  to the quarantine as a duplicate of A. Every copy in a group now
+  matches the kept copy directly.
+- Duplicate finder: black or single-colour video frames, such as fades,
+  matched every other clip with one. They could join unrelated videos and
+  fill the comparison limit, which left the results incomplete. Such
+  frames are no longer fingerprinted. Placeholder thumbnails no longer
+  match each other either, because photos are fingerprinted from the
+  original file.
+- Duplicate finder: after a server restart during a scan, the page showed
+  a frozen progress bar and refused new scans for 5 minutes. It now says
+  the scan stopped responding, and the slot is freed within 90 seconds.
+  A video stuck past its deadline no longer holds up the rest of the
+  scan.
+
+### Security
+
+- Dependencies with known vulnerabilities are updated in the web app and
+  bot images: Pillow 11.3.0 → 13.0.0 (one of them critical), cryptography
+  49.0.0 → 50.0.0, and aiohttp 3.11.11 → 3.14.4 in the Telegram bot. Both
+  Dockerfiles now also install Debian's security updates on top of the
+  Python base image (ffmpeg, OpenSSL, zstd), and a current setuptools in
+  place of the base image's outdated one.
 
 ## [1.5.0] — 2026-11-29
 
@@ -478,7 +674,8 @@ a network folder, Discord and Telegram.
 
 See [Security model](docs/security.md#known-limitations) for details.
 
-[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/Houdini99/MediaIndex/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Houdini99/MediaIndex/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Houdini99/MediaIndex/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Houdini99/MediaIndex/compare/v1.2.0...v1.3.0

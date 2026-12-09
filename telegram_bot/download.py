@@ -13,8 +13,8 @@ failure.
 """
 from bots_common.download import Downloader, fetch
 # Re-exported so the bot catches `download.Blocked` / `download.TooLarge`
-# / `download.NotAFile`.
-from bots_common.download import NotAFile, TooLarge  # noqa: F401
+# / `download.NotAFile` / `download.TryLater`.
+from bots_common.download import NotAFile, TooLarge, TryLater  # noqa: F401
 from bots_common.sniff import Blocked  # noqa: F401
 
 
@@ -27,7 +27,8 @@ class LinkDownloader(Downloader):
 
         Raises Blocked for a URL that is not on the public internet,
         TooLarge for an oversized file, NotAFile for a web page where the
-        file should be, and aiohttp's own errors for everything else; the
-        caller turns each into a reply.
+        file should be, TryLater for a host that refuses for now (MEGA's
+        quota), and aiohttp's own errors for everything else; the caller
+        turns each into a reply.
         """
-        await fetch(self.session(), url, dst, label, max_bytes)
+        await fetch(self.session(), url, dst, label, max_bytes, self.debrid)

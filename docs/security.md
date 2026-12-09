@@ -172,10 +172,14 @@ limited:
 | `telegram-bot` | user 101 | none |
 | `telegram-bot-api` | user 101 after start | `CHOWN`, `SETUID` and `SETGID`, which it needs to switch to that user |
 | `bgutil` | image default | none |
+| `warp` | user 65534 | none, and a read-only filesystem |
 
 These all run with `no-new-privileges`. Postgres, Redis, `bgutil` and the
 Telegram Bot API server are only on the internal `backend` network, and
-Redis requires a password. Only the web app is published, on loopback.
+Redis requires a password. `warp`, the bots' Cloudflare WARP proxy for
+Real-Debrid, is only on its own `warp` network with the two bots, and its
+tunnel runs in user space, so it changes nothing about the host's own
+network. Only the web app is published, on loopback.
 
 ## Known limitations
 

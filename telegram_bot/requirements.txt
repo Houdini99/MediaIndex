@@ -5,6 +5,9 @@ python-telegram-bot==21.9
 # The index client and the downloader in bots_common speak aiohttp
 # (discord.py brings its own for the Discord bot).
 aiohttp==3.14.4
+# AES for MEGA links: names and files are decrypted in the bot
+# (bots_common/mega.py). Same pin as the web app's.
+cryptography==50.0.0
 redis==5.2.1
 # yt-dlp, yt-dlp-ejs and the bgutil PO-token plugin are NOT installed by
 # this file: pip's layer is cached on its contents, so a line here would

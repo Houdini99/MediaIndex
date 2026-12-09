@@ -1,4 +1,5 @@
-"""One status message per Bunkr album, edited as its files settle.
+"""One status message per Bunkr album or MEGA folder, edited as its files
+settle.
 
 An album is one link that becomes many files, and each file used to post
 its own status line ("✅ `IMG_1.jpg` indexed for **alice** — tags: …"),
@@ -18,6 +19,12 @@ line that arrives inside the window is shown by a delayed edit once the
 window ends, so it never waits for the next file — which may be a video
 that takes minutes. finish() writes whatever is left and drops the
 progress line.
+
+A retry of a message skips the files an earlier attempt already settled,
+and any paste skips the files the index holds from an earlier time (by
+the link they came from); the status says how many of each, and its
+progress counts on from there. A stopped ingest (🛑) ends on where it
+stopped instead.
 
 Nothing here knows about Discord itself: the bot hands in how to post a
 message and how to edit one (IndexBot._report / _edit_report), which
@@ -41,12 +48,17 @@ class AlbumStatus:
     `post(text)` posts a new status message and returns it (None when it
     couldn't); `edit(sent, text)` replaces a posted message's text and
     returns whether that worked; `room` is how many characters one
-    message may hold.
+    message may hold; `skipped` files settled in an earlier attempt, and
+    `known` ones are in the index from an earlier time — neither is
+    downloaded, and neither gets a line of its own.
     """
 
     def __init__(self, album, post, edit, room, interval=EDIT_INTERVAL,
-                 clock=time.monotonic):
+                 clock=time.monotonic, skipped=0, known=0):
         self.album = album
+        self._skipped = skipped
+        self._known = known
+        self._halted = False        # the ingest was stopped (🛑)
         self._post, self._edit, self._room = post, edit, room
         self._interval, self._clock = interval, clock
         self._summary = None
@@ -82,6 +94,11 @@ class AlbumStatus:
         self._dirty = True
         await self._flush()
 
+    def halt(self):
+        """The message's ingest was stopped: finish() says where, instead
+        of only dropping the progress line."""
+        self._halted = True
+
     async def finish(self):
         """Every file has settled: show the rest, without the progress
         line."""
@@ -90,7 +107,8 @@ class AlbumStatus:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._timer
             self._timer = None
-        if self._done:
+        if self._done or self._known:
+            # An album the index holds all of still says so, once.
             await self._write(final=True)
 
     # ── Rendering ──────────────────────────────────────────────────────
@@ -104,8 +122,20 @@ class AlbumStatus:
             note = self.album.note()
             if note:
                 head.append(note[:1].upper() + note[1:])
-        foot = [] if final else \
-            [f"⬇️ {self._done}/{len(self.album.files)}…"]
+            if self._known:
+                head.append(f"♻️ {self._known} already in the index from an "
+                            f"earlier time — not downloaded again")
+            if self._skipped:
+                head.append(f"♻️ {self._skipped} already done in an earlier "
+                            f"attempt — not downloaded again")
+        at = (f"{self._skipped + self._known + self._done}"
+              f"/{len(self.album.files)}")
+        if not final:
+            foot = [f"⬇️ {at}…"]
+        elif self._halted:
+            foot = [f"🛑 Stopped at {at} — the rest wasn't downloaded"]
+        else:
+            foot = []
         return '\n'.join(head + lines + foot)
 
     # ── Writing ────────────────────────────────────────────────────────

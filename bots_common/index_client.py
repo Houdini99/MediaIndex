@@ -13,7 +13,8 @@ The bots hold no database credentials (Postgres is confined to the
 `backend` network), so "which index account linked this chat account?"
 is a question for the web app. Each bot subclasses IndexClient with its
 own lookup (discord_bot/index_client.py, telegram_bot/index_client.py);
-the answers are cached here. `upload` sends one file, `site_login`
+the answers are cached here. `upload` sends one file, `known_sources`
+asks which link sources it came from before, `site_login`
 fetches the stored login yt-dlp downloads a link with, and
 `store_site_login` saves what the site rotated it to (see
 bots_common/site_logins.py).
@@ -24,6 +25,9 @@ import time
 import aiohttp
 
 from .site_logins import StoredLogin
+
+#: Most source ids the index takes in one /api/sources/known call.
+SOURCES_PER_CALL = 500
 
 
 class AuthError(Exception):
@@ -212,15 +216,39 @@ class IndexClient:
             raise IndexUnavailable("the index sent an unreadable reply")
         return data
 
+    # ── Sources ────────────────────────────────────────────────────────
+    async def known_sources(self, sources):
+        """{source id: duplicate description} for each of `sources` an
+        indexed item already came from (bots_common/sources.py).
+
+        Asked before a link's files are downloaded, so the ones fetched
+        before can be skipped. An index from before this endpoint answers
+        404, which means nothing is known. Raises AuthError or
+        IndexUnavailable like the other lookups.
+        """
+        wanted = sorted({s for s in sources if s})
+        known = {}
+        for at in range(0, len(wanted), SOURCES_PER_CALL):
+            data = await self._json_call(
+                'POST', '/api/sources/known', not_found=(404,),
+                json={'sources': wanted[at:at + SOURCES_PER_CALL]})
+            if data is None:
+                return {}
+            found = data.get('known')
+            if isinstance(found, dict):
+                known.update(found)
+        return known
+
     # ── Upload ─────────────────────────────────────────────────────────
     async def upload(self, path, filename, tags, uploaded_for=None,
-                     private=False):
+                     private=False, source=None):
         """Upload one file and return an UploadResult.
 
         `uploaded_for` names the index user who should own the upload; the
         app honors it only for accounts in its DELEGATED_UPLOADERS.
         `private` stores it encrypted under that owner's key, visible to
-        nobody else.
+        nobody else. `source` is the link's source id (bots_common/
+        sources.py), which the index remembers the item by.
 
         One file per request keeps the result unambiguous. Raises
         AuthError when the app password is rejected; any other 4xx is an
@@ -233,6 +261,8 @@ class IndexClient:
             form.add_field('uploaded_for', uploaded_for)
         if private:
             form.add_field('private', '1')
+        if source:
+            form.add_field('source', source)
         with open(path, 'rb') as fh:
             form.add_field('file', fh, filename=filename,
                            content_type='application/octet-stream')

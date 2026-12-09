@@ -6,10 +6,14 @@ index — attachments (incl. forwarded ones), direct media links in the
 text, media behind embeds (GIF picker, unfurled image links), and
 platform links (YouTube, TikTok, …) resolved to files by yt-dlp, logged
 in with the site login the index stores for the link's site (see
-bots_common/site_logins.py). The
+bots_common/site_logins.py). MEGA files and folders come through
+Real-Debrid or straight from MEGA (bots_common/mega.py); a MEGA link sent
+without its key is answered with a request for the key, and the sender's
+next message (or reply) that is a key opens it. The
 result is signalled by reacting to the message (✅ ok, ♻️ duplicate,
 🚫 unsupported type, ❌ error, ⏳ auth backoff; ⬇️ marks a yt-dlp
-download in progress, 🔁 that a transient failure was queued for retry).
+download in progress, 🔁 that a transient failure was queued for retry,
+🔑 that a MEGA link waits for its key).
 
 DMs: a member holding the ingest role may DM the bot instead. Everything
 above applies, except that the media is indexed *privately* for them and
@@ -23,6 +27,7 @@ page, which the bot redeems with the sender's id.
 import asyncio
 import contextlib
 import functools
+import hashlib
 import logging
 import os
 import tempfile
@@ -32,8 +37,9 @@ import uuid
 import aiohttp
 import discord
 
-from bots_common import env, resolver, site_logins, sniff
-from bots_common.download import NotAFile, TooLarge
+from bots_common import (env, mega, realdebrid, resolver, site_logins, sniff,
+                         sources)
+from bots_common.download import NotAFile, TooLarge, TryLater
 from bots_common.index_client import AuthError, IndexUnavailable
 
 from . import config, download, notifier, parsing, retry
@@ -58,6 +64,16 @@ BACKOFF = '⏳'
 DOWNLOADING = '⬇️'
 QUEUED = '🔁'
 TAGGED = '🏷️'
+KEY = '🔑'
+STOP = '🛑'
+
+#: How many stopped messages are remembered, so work for one is never
+#: started again (IndexBot._stoppable).
+STOPPED_MEMORY = 1000
+
+#: Seconds a MEGA link sent without its key waits for the sender to send
+#: the key (IndexBot._ask_for_keys).
+MEGA_KEY_WAIT = 15 * 60
 
 
 class _Outcome:
@@ -74,8 +90,8 @@ class _Outcome:
 class _UrlSource:
     """Adapter so media behind links/embeds flows through _ingest exactly
     like an attachment (same .url/.filename/.size surface). A file from a
-    Bunkr album knows its album, so its status goes in the album's one
-    message (album_status.py)."""
+    Bunkr album or a MEGA folder knows its album, so its status goes in
+    the album's one message (album_status.py)."""
     __slots__ = ('url', 'filename', 'size', 'album')
 
     def __init__(self, url, filename, album=None):
@@ -95,6 +111,25 @@ class _LocalSource:
         self.filename = filename
         self.url = url
         self.size = os.path.getsize(path)
+
+
+def _settled_key(item):
+    """A source's (or a yt-dlp link's) id across attempts at one message,
+    for the retry queue's record of what already settled. Stable where it
+    has to be: an attachment by its id, since its CDN link is signed
+    afresh on every fetch; anything else by its link. Hashed, because a
+    MEGA file's link carries its key, and Redis has no need for it."""
+    if isinstance(item, str):
+        raw = f'link:{item}'
+    elif not isinstance(item, (_UrlSource, _LocalSource)) \
+            and getattr(item, 'id', None) is not None:
+        raw = f'attachment:{item.id}'
+    else:
+        url = item.url
+        if parsing.is_discord_cdn(url):
+            url = url.split('?', 1)[0]
+        raw = f'url:{url}'
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
 # How often a message waiting for its link embeds is looked at again.
@@ -130,6 +165,21 @@ def _unfurled(pages, embeds, others):
     return len(missing) <= len(embed_keys - page_keys)
 
 
+class _PendingKey:
+    """A MEGA link that came without its key, waiting for its sender to
+    send the key (IndexBot._take_mega_key). `tags` are the tags its
+    message carried; `prompt` is the bot's question, which a reply may
+    answer; `task` ends the wait."""
+    __slots__ = ('message', 'url', 'tags', 'prompt', 'task')
+
+    def __init__(self, message, url, tags, prompt):
+        self.message = message
+        self.url = url
+        self.tags = list(tags)
+        self.prompt = prompt
+        self.task = None
+
+
 class _PendingForward:
     """A forwarded ingest waiting out its tag grace window: forwards can't
     carry a comment, so the author's tag list arrives as a separate text
@@ -156,7 +206,20 @@ class IndexBot(discord.Client):
         # channel forwards, or the other way round.
         self._pending_forwards = {}
         self._forward_tasks = set()   # strong refs, same asyncio gotcha
-        self._downloader = download.CdnDownloader()
+        self._downloader = download.CdnDownloader(
+            debrid=realdebrid.build(config.REAL_DEBRID_API_KEY,
+                                    config.REAL_DEBRID_PROXY))
+        # (channel_id, author_id) -> [_PendingKey, …]: MEGA links waiting
+        # for their key, per sender and place like the forwards above.
+        self._pending_keys = {}
+        self._key_tasks = set()       # strong refs, same asyncio gotcha
+        # message id -> {asyncio.Task, …}: the ingest running for it (or a
+        # forward waiting for its tags), so a 🛑 or deleting the message
+        # can stop it (_stop).
+        self._running = {}
+        # Message ids stopped lately, oldest first (a dict as an ordered
+        # set): no work is started for them again.
+        self._stopped = {}
         self._log_channel = None      # resolved bot-logs channel (cache)
         self._announced = False       # startup line posted once per process
         self._retry = retry.RetryQueue(
@@ -201,6 +264,7 @@ class IndexBot(discord.Client):
                      if self._resolver_enabled() else "off")
             logins = await self._logins_status()
             tokens = await self._pot_status()
+            megas = await self._mega_status()
             queued = await self._retry.pending() if self._retry else 0
             retries = (f"on, {queued} queued" if self._retry else "off")
             gate = (f"@{config.INGEST_ROLE} only" if config.INGEST_ROLE
@@ -216,6 +280,7 @@ class IndexBot(discord.Client):
                 f"link resolver: {ytdlp}, "
                 f"site logins: {logins}, "
                 f"PO tokens: {tokens}, "
+                f"MEGA: {megas}, "
                 f"retries: {retries})")
 
     async def _logins_status(self):
@@ -259,6 +324,26 @@ class IndexBot(discord.Client):
             return f"⚠️ unreachable — {type(e).__name__}"
         version = data.get('version') if isinstance(data, dict) else None
         return f"on (bgutil {version or '?'})"
+
+    async def _mega_status(self):
+        """How MEGA files arrive, for the startup line: through which
+        Real-Debrid account (over Cloudflare WARP), or straight from MEGA.
+        It can never raise out of on_ready."""
+        debrid = self._downloader.debrid
+        if debrid is None:
+            return (f"straight from MEGA "
+                    f"({realdebrid.off_reason(config.REAL_DEBRID_API_KEY)})")
+        try:
+            user = await debrid.account(self._downloader.session())
+        except Exception as e:
+            logging.warning("real-debrid: startup check failed — %s", e)
+            return (f"⚠️ Real-Debrid not reachable over WARP ({e}), "
+                    f"straight from MEGA until it is")
+        until = str(user.get('expiration') or '')[:10]
+        return (f"through Real-Debrid over Cloudflare WARP "
+                f"({user.get('type') or '?'}"
+                f"{' until ' + until if until else ''}), else straight "
+                f"from MEGA")
 
     @staticmethod
     def _resolver_enabled():
@@ -351,7 +436,9 @@ class IndexBot(discord.Client):
                 "ingest: ignoring message %s — author %s lacks the %r role",
                 message.id, message.author.id, config.INGEST_ROLE)
             return
-        await self._handle_message(message)
+        if await self._take_mega_key(message):
+            return
+        await self._stoppable(message, self._handle_message(message))
 
     async def _on_dm(self, message):
         """The DM ingest gate — the same role as the channel's, checked
@@ -366,7 +453,9 @@ class IndexBot(discord.Client):
                 "ingest: ignoring DM %s — author %s lacks the %r role",
                 message.id, message.author.id, config.INGEST_ROLE)
             return
-        await self._handle_message(message)
+        if await self._take_mega_key(message):
+            return
+        await self._stoppable(message, self._handle_message(message))
 
     async def _home_member(self, user_id):
         """The DM author as a member of the ingest channel's server, or None.
@@ -387,7 +476,7 @@ class IndexBot(discord.Client):
                             exc_info=True)
             return None
 
-    async def _dm_sender_linked(self, message, attempts, tags):
+    async def _dm_sender_linked(self, message, attempts, tags, done=None):
         """Whether a DM may go ahead: its sender linked an index account,
         so there is someone to store it privately for. Otherwise says why
         in the DM — and settles the message as retryable when the index
@@ -405,7 +494,7 @@ class IndexBot(discord.Client):
             return False
         await self._react(message, outcome.emoji)
         await self._report(message, f"{outcome.emoji} {outcome.reason}")
-        await self._settle(message, [outcome], attempts, tags)
+        await self._settle(message, [outcome], attempts, tags, done=done)
         return False
 
     async def _tell_unlinked(self, message):
@@ -450,7 +539,8 @@ class IndexBot(discord.Client):
                          else ".")
         await self._report(message, text)
 
-    async def _handle_message(self, message, attempts=0, tags=None):
+    async def _handle_message(self, message, attempts=0, tags=None,
+                              keys=None, done=None):
         """Ingest everything ingestible in one message.
 
         `attempts` is how many attempts have already been made (0 for a
@@ -458,77 +548,173 @@ class IndexBot(discord.Client):
         overrides the message's own tag list — the retry path passes the
         tags that were in effect the first time, since a forward's tags
         arrived as a follow-up message that will not be sent again.
+        `keys` ({handle: key}) are the keys the sender sent for the
+        message's keyless MEGA links, which a retry needs the same way.
+        A keyless MEGA link without one is asked about (_ask_for_keys) —
+        on the first attempt only. `done` holds the _settled_key of every
+        source and link an earlier attempt settled for good; they are not
+        downloaded again.
         """
+        done = set(done or ())
         # Checked here rather than in _on_dm so a redrive re-checks it too,
         # and before anything is downloaded.
-        if self._is_dm(message) \
-                and not await self._dm_sender_linked(message, attempts, tags):
+        if self._is_dm(message) and not await self._dm_sender_linked(
+                message, attempts, tags, done):
             return
         if attempts:
             # A previous attempt's verdict no longer applies.
             for emoji in (ERROR, BACKOFF):
                 await self._unreact(message, emoji)
-        sources, tag_text, urls = await self._gather_sources(message)
+        sources, tag_text, urls = await self._gather_sources(message, keys)
         user_tags = list(tags) if tags is not None \
             else parsing.parse_message_tags(tag_text)
+        keyless = [] if attempts else self._keyless_links(message, keys)
+        if keyless:
+            await self._ask_for_keys(message, keyless, user_tags)
         if not sources:
             if urls:
                 # Links, but no directly ingestible media behind them —
                 # a platform page (YouTube, TikTok, …) may still resolve
                 # through yt-dlp; otherwise it's an article/dead link.
                 handled, outcomes = await self._resolve_and_ingest(
-                    message, urls, user_tags)
+                    message, urls, user_tags, done)
                 if not handled:
                     await self._react(message, UNSUPPORTED)
                     return
-                await self._settle(message, outcomes, attempts, user_tags)
+                await self._settle(message, outcomes, attempts, user_tags,
+                                   keys, done)
                 return
-            if tags is None:
+            if tags is None and not keyless:
                 await self._apply_pending_tags(message)
             return
         backoff = await self._backing_off(message)
         if backoff:
-            await self._settle(message, [backoff], attempts, user_tags)
+            await self._settle(message, [backoff], attempts, user_tags, keys,
+                               done)
             return
         if tags is None and message.message_snapshots and not user_tags \
                 and config.FORWARD_TAG_WAIT > 0:
             # A forward can't carry its own comment — give the author a
             # grace window to post the tag list as the next message.
-            self._schedule_forward_ingest(message, sources, attempts)
+            self._schedule_forward_ingest(message, sources, attempts, keys)
             return
-        await self._ingest_all(message, sources, user_tags, attempts)
+        await self._ingest_all(message, sources, user_tags, attempts, keys,
+                               done)
 
-    async def _ingest_all(self, message, sources, tags, attempts):
+    async def _ingest_all(self, message, sources, tags, attempts, keys=None,
+                          done=None):
         """Ingest each source with the same tags, react with each outcome,
-        and settle the message. The files of a Bunkr album report into one
-        status message per album, edited as they settle, rather than a
-        line each."""
+        and settle the message. The files of a Bunkr album or a MEGA folder
+        report into one status message per album, edited as they settle,
+        rather than a line each.
+
+        A source in `done` (see _handle_message) settled for good in an
+        earlier attempt and is skipped; every source that settles for good
+        now joins it, so a retry only tries what failed for a reason that
+        may pass — one file of a 500-file folder, not all 500 again.
+
+        A link file the index already holds from an earlier time (see
+        _known_sources) is not downloaded at all: an album counts those in
+        its status, a lone link says which item it is."""
+        done = set() if done is None else done
+        keyed = [(src, _settled_key(src)) for src in sources]
+        skipped, seen = {}, {}
+        for src, key in keyed:
+            if key in done:
+                album = getattr(src, 'album', None)
+                url = album.url if album is not None else None
+                skipped[url] = skipped.get(url, 0) + 1
+        if skipped:
+            logging.info("retry: message %s — %d file(s) settled in an "
+                         "earlier attempt, not downloaded again", message.id,
+                         sum(skipped.values()))
+        known = await self._known_sources(
+            message, [(src, key) for src, key in keyed if key not in done])
+        for src, key in keyed:
+            album = getattr(src, 'album', None)
+            if key in known and album is not None:
+                seen[album.url] = seen.get(album.url, 0) + 1
         outcomes, albums = [], {}
         try:
-            for src in sources:
+            for src, key in keyed:
+                if key in done:
+                    continue
                 album = getattr(src, 'album', None)
                 status = None
                 if album is not None:
                     status = albums.get(album.url)
                     if status is None:
                         status = albums[album.url] = self._album_status(
-                            message, album)
-                outcome = await self._ingest(src, message, tags, status)
-                await self._react(message, outcome.emoji)
+                            message, album, skipped.get(album.url, 0),
+                            seen.get(album.url, 0))
+                if key in known:
+                    outcome = await self._already_known(
+                        src, message, status, known[key])
+                else:
+                    outcome = await self._ingest(src, message, tags, status)
+                if outcome.emoji not in {o.emoji for o in outcomes}:
+                    await self._react(message, outcome.emoji)
                 outcomes.append(outcome)
+                if not outcome.retryable:
+                    done.add(key)
+        except asyncio.CancelledError:
+            for status in albums.values():
+                status.halt()       # stopped: say where
+            raise
         finally:
             for status in albums.values():
                 await status.finish()
-        await self._settle(message, outcomes, attempts, tags)
+        await self._settle(message, outcomes, attempts, tags, keys, done)
 
-    def _album_status(self, message, album):
+    def _album_status(self, message, album, skipped=0, known=0):
         """The AlbumStatus for one album's files, posting where _report
-        would."""
+        would. `skipped` of them settled in an earlier attempt, `known`
+        are in the index from an earlier time."""
         return AlbumStatus(
             album,
             post=functools.partial(self._report, message),
             edit=functools.partial(self._edit_report, message),
-            room=2000 - len(self._report_suffix(message)))
+            room=2000 - len(self._report_suffix(message)),
+            skipped=skipped, known=known)
+
+    # ── Links fetched before ───────────────────────────────────────────
+    async def _known_sources(self, message, keyed):
+        """{settled key: duplicate description} for each link file of
+        `keyed` ((source, _settled_key) pairs) the index already holds from
+        an earlier time — by the link it came from (bots_common/
+        sources.py), so it is known before a byte is downloaded. Without an
+        answer from the index, nothing is known and everything is fetched
+        as before."""
+        ids = {}
+        for src, key in keyed:
+            if isinstance(src, _UrlSource):
+                sid = sources.source_id(src.url)
+                if sid:
+                    ids[key] = sid
+        if not ids:
+            return {}
+        try:
+            answer = await self.index.known_sources(ids.values())
+        except Exception as e:
+            logging.warning("ingest: couldn't ask the index which links of "
+                            "message %s it has seen: %s", message.id, e)
+            return {}
+        known = {key: answer[sid] for key, sid in ids.items()
+                 if sid in answer}
+        if known:
+            logging.info("ingest: message %s — %d file(s) are in the index "
+                         "from an earlier time, not downloaded again",
+                         message.id, len(known))
+        return known
+
+    async def _already_known(self, src, message, status, duplicate):
+        """Settle a link file the index holds already, without fetching it:
+        an album counts it in its status, a lone link says which item."""
+        if status is None:
+            await self._report(
+                message, f"♻️ `{src.filename}` — not downloaded, "
+                         f"{self._describe_duplicate(duplicate)}")
+        return _Outcome(DUPLICATE)
 
     # ── Index login backoff ────────────────────────────────────────────
     async def _backing_off(self, message):
@@ -556,9 +742,11 @@ class IndexBot(discord.Client):
         return _Outcome(BACKOFF, True, "the index rejected our login")
 
     # ── Retry queue ────────────────────────────────────────────────────
-    async def _settle(self, message, outcomes, attempts, tags):
+    async def _settle(self, message, outcomes, attempts, tags, keys=None,
+                      done=None):
         """Close out a message: queue a retry when any outcome was a
-        transient failure, otherwise clear the queued marker."""
+        transient failure, otherwise clear the queued marker. `keys` and
+        `done` ride along with the retry (see _handle_message)."""
         retryable = [o for o in outcomes if o.retryable]
         if not retryable:
             await self._unreact(message, QUEUED)
@@ -569,7 +757,8 @@ class IndexBot(discord.Client):
         if len(retryable) > 1:
             reason += f" (+{len(retryable) - 1} more)"
         delay = await self._retry.schedule(message.channel.id, message.id,
-                                           reason, attempts, tags)
+                                           reason, attempts, tags, keys,
+                                           done)
         if delay is None:
             await self._unreact(message, QUEUED)
             await self._report(
@@ -609,7 +798,8 @@ class IndexBot(discord.Client):
                     await self._retry.schedule(
                         entry['channel_id'], entry['message_id'],
                         "the retry attempt itself failed",
-                        entry['attempts'], entry.get('tags'))
+                        entry['attempts'], entry.get('tags'),
+                        entry.get('keys'), entry.get('done'))
 
     async def _retry_one(self, entry):
         channel = self.get_channel(entry['channel_id']) \
@@ -624,18 +814,23 @@ class IndexBot(discord.Client):
         logging.info("retry: attempt %d for message %s (%s)",
                      entry['attempts'] + 1, message.id,
                      entry.get('reason'))
-        await self._handle_message(message, attempts=entry['attempts'],
-                                   tags=entry.get('tags') or None)
+        await self._stoppable(message, self._handle_message(
+            message, attempts=entry['attempts'],
+            tags=entry.get('tags') or None,
+            keys=entry.get('keys') or None, done=entry.get('done')))
 
     # ── Source discovery ───────────────────────────────────────────────
-    async def _gather_sources(self, message):
+    async def _gather_sources(self, message, keys=None):
         """Everything ingestible in a message: attachments (incl. forwarded
         snapshots), direct media links in the text, the files of a Bunkr
-        album, and media behind embeds (GIF picker, unfurled image/GIF
-        links). Returns (sources, tag_text, urls) — tag_text is the
-        author's text with URLs removed, so a link post can carry a tag
-        list too; urls feed the yt-dlp fallback when nothing was directly
-        ingestible, and leave out the albums, which are settled here."""
+        album or a MEGA folder, a MEGA file, and media behind embeds (GIF
+        picker, unfurled image/GIF links). Returns (sources, tag_text,
+        urls) — tag_text is the author's text with URLs removed, so a link
+        post can carry a tag list too; urls feed the yt-dlp fallback when
+        nothing was directly ingestible, and leave out the albums and every
+        MEGA link, which are settled here (a keyless one by
+        _handle_message, which asks for its key). `keys` fill in the
+        keys the sender sent for keyless MEGA links."""
         sources, seen = [], set()
         texts = [message.content or '']
         attachments = list(message.attachments)
@@ -645,21 +840,18 @@ class IndexBot(discord.Client):
             texts.append(getattr(snapshot, 'content', None) or '')
         sources.extend(attachments)
 
-        urls = [u for text in texts for u in parsing.extract_urls(text)]
+        urls = [mega.complete(u, keys)
+                for text in texts for u in parsing.extract_urls(text)]
         for url in urls:
             fname = parsing.media_url_info(url, config.ALLOWED_EXT)
             if fname and url not in seen:
                 seen.add(url)
                 sources.append(_UrlSource(url, fname))
-        albums = await self._read_albums(message,
-                                         [u for u in urls if u not in seen])
-        for url, album in albums.items():
-            seen.add(url)
-            for link, fname in album.files:
-                if link not in seen:
-                    seen.add(link)
-                    sources.append(_UrlSource(link, fname, album))
-        urls = [u for u in urls if u not in albums]
+        albums = await self._read_albums(
+            message, [u for u in urls if u not in seen
+                      and not mega.needs_key(u)])
+        sources.extend(self._album_sources(albums, seen))
+        urls = [u for u in urls if u not in albums and not mega.is_link(u)]
         # First call compiles every extractor's URL regex — off the loop.
         claimed = set(await asyncio.to_thread(resolver.filter_resolvable,
                                               list(dict.fromkeys(urls)))) \
@@ -696,17 +888,38 @@ class IndexBot(discord.Client):
 
         return sources, parsing.strip_urls(message.content), urls
 
-    async def _read_albums(self, message, urls):
-        """{url: bunkr.Album} for the Bunkr albums among `urls`, each read
-        into the files it holds (at most DISCORD_ALBUM_MAX_FILES of them).
+    @staticmethod
+    def _album_sources(albums, seen):
+        """The _UrlSource of every file in `albums` not in `seen` (which
+        this updates). A grouped album's files carry it, so they report
+        into its one status message; a single MEGA file reports on its
+        own."""
+        sources = []
+        for url, album in albums.items():
+            group = album if album.grouped else None
+            for link, fname in album.files:
+                # A single MEGA file's link is the album's own link.
+                if link not in seen:
+                    seen.add(link)
+                    sources.append(_UrlSource(link, fname, group))
+            seen.add(url)
+        return sources
 
-        An album nothing comes of is settled here, with its 🚫 and its
-        reason. No later path could do better — yt-dlp has no Bunkr
-        support — so the album links are not handed on. What an album with
-        files leaves out is said at the top of its status message, once
-        its files are ingested (_ingest_all).
+    async def _read_albums(self, message, urls):
+        """{url: albums.Album} for the Bunkr albums and the MEGA links
+        (with their key) among `urls`, each read into the files it holds —
+        at most DISCORD_ALBUM_MAX_FILES of an album's or folder's.
+
+        A link nothing comes of is settled here, with its 🚫 and its
+        reason. No later path could do better — yt-dlp has no Bunkr or
+        MEGA support — so these links are not handed on. What an album
+        with files leaves out is said at the top of its status message,
+        once its files are ingested (_ingest_all). With albums turned off
+        (0), only MEGA links are read: a folder is then refused here, a
+        single file still taken.
         """
-        if not config.ALBUM_MAX_FILES:
+        urls = [u for u in urls if config.ALBUM_MAX_FILES or mega.is_link(u)]
+        if not urls:
             return {}
         albums = await self._downloader.read_albums(
             urls, config.ALLOWED_EXT, config.ALBUM_MAX_FILES)
@@ -776,13 +989,17 @@ class IndexBot(discord.Client):
         return [c for c in candidates if c]
 
     # ── Link fallback: yt-dlp ──────────────────────────────────────────
-    async def _resolve_and_ingest(self, message, urls, user_tags):
+    async def _resolve_and_ingest(self, message, urls, user_tags,
+                                  done=None):
         """Second chance for links with no directly ingestible media:
         yt-dlp, logged in with whatever the index stores for the link's
         site. A link a real extractor claims is resolved straight away; one
         that only the generic extractor would take is probed first.
         Returns (handled, outcomes) — handled is False when there is
-        nothing to try and the caller posts the 🚫."""
+        nothing to try and the caller posts the 🚫. A link in `done`
+        settled in an earlier attempt and is skipped; one that settles now
+        is added (see _ingest_all)."""
+        done = set() if done is None else done
         if not self._resolver_enabled():
             return False, []
         # First call compiles every extractor's URL regex — off the loop.
@@ -800,10 +1017,15 @@ class IndexBot(discord.Client):
         outcomes = []
         try:
             for url, probe in plan:
+                key = _settled_key(url)
+                if key in done:
+                    continue
                 outcome = await self._resolve_one(url, probe, message,
                                                   user_tags)
                 await self._react(message, outcome.emoji)
                 outcomes.append(outcome)
+                if not outcome.retryable:
+                    done.add(key)
         finally:
             await self._unreact(message, DOWNLOADING)
         return True, outcomes
@@ -913,6 +1135,276 @@ class IndexBot(discord.Client):
             return _Outcome(UNSUPPORTED, False, reason)
         return None
 
+    # ── MEGA links without their key ───────────────────────────────────
+    @staticmethod
+    def _keyless_links(message, keys=None):
+        """The MEGA links in a message (and its forwarded snapshots) that
+        came without their key and have none in `keys`."""
+        texts = [getattr(message, 'content', None) or '']
+        texts += [getattr(snapshot, 'content', None) or ''
+                  for snapshot in getattr(message, 'message_snapshots',
+                                          None) or ()]
+        urls = [mega.complete(u, keys)
+                for text in texts for u in parsing.extract_urls(text)]
+        return [u for u in dict.fromkeys(urls) if mega.needs_key(u)]
+
+    async def _ask_for_keys(self, message, urls, tags):
+        """MEGA encrypts everything, names included, so a link without its
+        key can't even be read: ask the sender for the key, in reply to
+        the message, and wait MEGA_KEY_WAIT for it (_take_mega_key)."""
+        waiting = self._pending_keys.setdefault(self._forward_key(message),
+                                                [])
+        for url in urls:
+            if any(p.url == url for p in waiting):
+                continue           # the same link, asked about already
+            noun = mega.parse(url).noun
+            prompt = await self._prompt(
+                message,
+                f"🔑 <{url}> came without its key, so I can't open the "
+                f"{noun}. Send me the key — the part after `#` in the full "
+                f"link — as your next message here, or reply to this one. "
+                f"I'll wait {MEGA_KEY_WAIT // 60} minutes.")
+            pending = _PendingKey(message, url, tags, prompt)
+            waiting.append(pending)
+            pending.task = asyncio.get_running_loop().create_task(
+                self._expire_key(pending))
+            self._key_tasks.add(pending.task)
+            pending.task.add_done_callback(self._key_tasks.discard)
+            logging.info("mega: %s from %s waits for its key",
+                         mega.parse(url).shown, message.author.id)
+        await self._react(message, KEY)
+
+    async def _prompt(self, message, text):
+        """A question for the sender, in reply to their message where they
+        posted it — unlike a status line, it needs an answer there. Falls
+        back to _report when the bot can't post in that channel."""
+        try:
+            return await message.channel.send(
+                text[:2000], suppress_embeds=True,
+                reference=message.to_reference(fail_if_not_exists=False))
+        except discord.HTTPException:
+            logging.warning("mega: could not ask for a key in reply to %s",
+                            message.id, exc_info=True)
+            return await self._report(message, text)
+
+    def _drop_pending_key(self, pending):
+        """Stop waiting for `pending`'s key. False when it no longer
+        waited (taken, or expired)."""
+        place = self._forward_key(pending.message)
+        waiting = self._pending_keys.get(place) or []
+        if pending not in waiting:
+            return False
+        waiting.remove(pending)
+        if not waiting:
+            self._pending_keys.pop(place, None)
+        return True
+
+    async def _expire_key(self, pending):
+        await asyncio.sleep(MEGA_KEY_WAIT)
+        if not self._drop_pending_key(pending):
+            return
+        await self._unreact(pending.message, KEY)
+        await self._react(pending.message, UNSUPPORTED)
+        await self._report(
+            pending.message,
+            f"🚫 <{pending.url}> — no key arrived within "
+            f"{MEGA_KEY_WAIT // 60} minutes. Post the full link, with the "
+            f"part after `#`, to try again.")
+
+    async def _take_mega_key(self, message):
+        """When `message` is the key to one of its author's keyless MEGA
+        links here, open that link with it and ingest what it holds, under
+        the tags its own message carried. True when the message was taken
+        as a key, so nothing else is done with it (a key would otherwise
+        pass for a one-word tag list).
+
+        A reply to the link or to the bot's question picks that link;
+        otherwise each waiting link the key's length fits is tried, oldest
+        first. A key that opens none of them is said to be wrong, and the
+        links keep waiting."""
+        waiting = self._pending_keys.get(self._forward_key(message))
+        key = mega.parse_key(message.content) if waiting else None
+        fits = [p for p in waiting if mega.key_fits(p.url, key)] \
+            if key else []
+        if not fits:
+            return False
+        replied = getattr(getattr(message, 'reference', None),
+                          'message_id', None)
+        if replied:
+            fits.sort(key=lambda p: replied not in (
+                p.message.id, getattr(p.prompt, 'id', None)))
+        for pending in fits:
+            url = mega.with_key(pending.url, key)
+            if await self._downloader.key_opens(url) is False:
+                continue
+            if not self._drop_pending_key(pending):
+                continue           # it expired while MEGA was asked
+            pending.task.cancel()
+            await self._react(message, KEY)
+            await self._stoppable(pending.message,
+                                  self._ingest_keyed(pending, key, url))
+            return True
+        await self._react(message, ERROR)
+        what = "that MEGA link" if len(fits) == 1 \
+            else "any of the MEGA links waiting for one"
+        await self._prompt(message, f"❌ That key doesn't open {what}. Check "
+                                    f"it and send it again.")
+        return True
+
+    async def _ingest_keyed(self, pending, key, url):
+        """A keyless MEGA link, opened with the key its sender sent:
+        ingested as if the full link had been in its message, with that
+        message's reactions and tags. The key rides along with a retry."""
+        message = pending.message
+        await self._unreact(message, KEY)
+        albums = await self._read_albums(message, [url])
+        sources = self._album_sources(albums, set())
+        if not sources:
+            return                 # _read_albums said why
+        keys = {mega.parse(pending.url).handle: key}
+        backoff = await self._backing_off(message)
+        if backoff:
+            await self._settle(message, [backoff], 0, pending.tags, keys)
+            return
+        await self._ingest_all(message, sources, pending.tags, 0, keys)
+
+    # ── Stopping a message's ingest ────────────────────────────────────
+    #
+    # A 🛑 on a message (from its author, or from someone who may delete
+    # it anyway), or deleting the message, stops everything the bot is
+    # doing or will do for it: the downloads running now, a queued retry,
+    # a forward waiting for its tags, MEGA links waiting for their key.
+    # What is already in the index stays. Without this, the only way to
+    # stop a 500-file MEGA folder was to stop the bot.
+
+    def _track(self, message_id, task):
+        """Register `task` as work for the message, until it ends."""
+        self._running.setdefault(message_id, set()).add(task)
+
+        def done(task):
+            tasks = self._running.get(message_id)
+            if tasks is not None:
+                tasks.discard(task)
+                if not tasks:
+                    del self._running[message_id]
+        task.add_done_callback(done)
+
+    async def _stoppable(self, message, work):
+        """Run `work` (a coroutine: the ingest for `message`) as a task of
+        its own, registered under the message, so _stop can end it alone —
+        cancelling the caller would take the event handler or the whole
+        retry loop with it. A stop is not an error: it returns quietly.
+        Work for a message stopped before is not started at all."""
+        if message.id in self._stopped:
+            work.close()
+            logging.info("stop: not starting message %s — it was stopped",
+                         message.id)
+            return
+        task = asyncio.get_running_loop().create_task(work)
+        self._track(message.id, task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not task.cancelled() or asyncio.current_task().cancelling():
+                raise               # we are being cancelled ourselves
+
+    def _waiting_keys(self, message_id):
+        """The _PendingKeys of the message's keyless MEGA links."""
+        return [p for waiting in self._pending_keys.values() for p in waiting
+                if p.message.id == message_id]
+
+    async def _has_work(self, channel_id, message_id):
+        """Whether anything is running, queued or waiting for the message."""
+        if message_id in self._running or self._waiting_keys(message_id):
+            return True
+        return self._retry is not None \
+            and await self._retry.queued(channel_id, message_id)
+
+    async def _stop(self, channel_id, message_id):
+        """Stop everything for one message (see above). Returns what was
+        stopped, in words, or '' when there was nothing."""
+        self._stopped[message_id] = None
+        while len(self._stopped) > STOPPED_MEMORY:
+            del self._stopped[next(iter(self._stopped))]
+        stopped = []
+        tasks = self._running.pop(message_id, set())
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # Let them wind down (a folder's status says where it stopped)
+            # before the retry is dropped: one may have just queued it.
+            await asyncio.wait(tasks)
+            stopped.append("nothing more is downloaded")
+        keys = self._waiting_keys(message_id)
+        for pending in keys:
+            if self._drop_pending_key(pending):
+                pending.task.cancel()
+        if keys:
+            stopped.append("no more waiting for the MEGA key")
+        if self._retry is not None \
+                and await self._retry.drop(channel_id, message_id):
+            stopped.append("its retry is cancelled")
+        if stopped:
+            logging.info("stop: message %s — %s", message_id,
+                         ", ".join(stopped))
+        return ", ".join(stopped)
+
+    async def on_raw_reaction_add(self, payload):
+        """🛑 on a message in the ingest channel or a DM stops its ingest
+        (_stop). Raw, because the message is rarely in the cache."""
+        if str(payload.emoji) != STOP \
+                or (self.user and payload.user_id == self.user.id):
+            return
+        dm = payload.guild_id is None
+        if not dm and payload.channel_id != config.INGEST_CHANNEL_ID:
+            return
+        if not await self._has_work(payload.channel_id, payload.message_id):
+            return
+        try:
+            channel = self.get_channel(payload.channel_id) \
+                or await self.fetch_channel(payload.channel_id)
+            message = await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
+            logging.warning("stop: could not read message %s",
+                            payload.message_id, exc_info=True)
+            return
+        member = payload.member
+        if not dm and payload.user_id != message.author.id and not (
+                member is not None
+                and channel.permissions_for(member).manage_messages):
+            logging.info("stop: ignoring 🛑 from %s on message %s — not its "
+                         "author", payload.user_id, message.id)
+            return
+        stopped = await self._stop(payload.channel_id, message.id)
+        if not stopped:
+            return
+        for emoji in (DOWNLOADING, QUEUED, KEY):
+            await self._unreact(message, emoji)
+        await self._react(message, STOP)
+        who = (member or message.author).display_name
+        await self._report(message, f"🛑 Stopped by **{who}** — {stopped}. "
+                                    f"What's already in the index stays.")
+
+    async def on_raw_message_delete(self, payload):
+        """A deleted message is stopped too: there is nothing left to
+        retry from, and the sender asked for it to be gone."""
+        await self._stop_deleted(payload.channel_id, payload.guild_id,
+                                 [payload.message_id])
+
+    async def on_raw_bulk_message_delete(self, payload):
+        await self._stop_deleted(payload.channel_id, payload.guild_id,
+                                 list(payload.message_ids))
+
+    async def _stop_deleted(self, channel_id, guild_id, message_ids):
+        for message_id in message_ids:
+            if not await self._has_work(channel_id, message_id):
+                continue
+            stopped = await self._stop(channel_id, message_id)
+            if stopped and guild_id is not None:
+                # A DM's files are private: its deletion is only logged.
+                await self._log(f"🛑 A message in <#{channel_id}> was "
+                                f"deleted while I was on it — {stopped}.")
+
     # ── Forward tag grace window ───────────────────────────────────────
     async def _apply_pending_tags(self, message):
         """Text-only message: when it parses as a tag list and the author
@@ -936,14 +1428,16 @@ class IndexBot(discord.Client):
     def _forward_key(message):
         return (message.channel.id, message.author.id)
 
-    def _schedule_forward_ingest(self, message, attachments, attempts=0):
+    def _schedule_forward_ingest(self, message, attachments, attempts=0,
+                                 keys=None):
         entry = _PendingForward()
         self._pending_forwards.setdefault(self._forward_key(message),
                                           []).append(entry)
         task = self.loop.create_task(
-            self._ingest_forward(message, attachments, entry, attempts))
+            self._ingest_forward(message, attachments, entry, attempts, keys))
         self._forward_tasks.add(task)
         task.add_done_callback(self._forward_task_done)
+        self._track(message.id, task)
 
     def _forward_task_done(self, task):
         self._forward_tasks.discard(task)
@@ -953,23 +1447,29 @@ class IndexBot(discord.Client):
             self.loop.create_task(self._log(
                 "❌ a forward ingest task crashed — check the container logs"))
 
-    async def _ingest_forward(self, message, attachments, entry, attempts=0):
+    async def _ingest_forward(self, message, attachments, entry, attempts=0,
+                              keys=None):
         """Wait for the author's follow-up tag message (or the grace-window
         timeout), then ingest the forwarded attachments."""
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(entry.event.wait(), config.FORWARD_TAG_WAIT)
-        # Timeout path: the entry is still registered — retire it.
-        key = self._forward_key(message)
-        lst = self._pending_forwards.get(key)
-        if lst and entry in lst:
-            lst.remove(entry)
-            if not lst:
-                del self._pending_forwards[key]
+        try:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(entry.event.wait(),
+                                       config.FORWARD_TAG_WAIT)
+        finally:
+            # Timeout (or 🛑) path: the entry is still registered — retire
+            # it, so a tag list sent later doesn't count a stopped forward.
+            key = self._forward_key(message)
+            lst = self._pending_forwards.get(key)
+            if lst and entry in lst:
+                lst.remove(entry)
+                if not lst:
+                    del self._pending_forwards[key]
         backoff = await self._backing_off(message)
         if backoff:
-            await self._settle(message, [backoff], attempts, entry.tags)
+            await self._settle(message, [backoff], attempts, entry.tags, keys)
             return
-        await self._ingest_all(message, attachments, entry.tags, attempts)
+        await self._ingest_all(message, attachments, entry.tags, attempts,
+                               keys)
 
     # ── Ingest ─────────────────────────────────────────────────────────
     async def _ingest(self, att, message, user_tags, status=None):
@@ -1004,6 +1504,7 @@ class IndexBot(discord.Client):
         local = getattr(att, 'path', None)
         tmp = local or os.path.join(tempfile.gettempdir(),
                                     f"ingest-{uuid.uuid4().hex}.{ext}")
+        step = "the download"     # for a network error: where it happened
         try:
             # Asked before a byte is downloaded.
             uploaded_for = await self.index.lookup_discord_user(
@@ -1021,9 +1522,12 @@ class IndexBot(discord.Client):
                          " (private)" if private else "")
             if not local:
                 await self._downloader.download(att, tmp)
+            step = "the upload to the index"
+            source = (sources.source_id(att.url)
+                      if isinstance(att, _UrlSource) else None)
             result = await self.index.upload(tmp, att.filename, tags,
                                              uploaded_for=uploaded_for,
-                                             private=private)
+                                             private=private, source=source)
         except AuthError:
             return await self._auth_failed(message, 'ingest', label, say)
         except IndexUnavailable as e:
@@ -1045,6 +1549,11 @@ class IndexBot(discord.Client):
             # way the bot reads it: a settled answer, not a retry.
             await say(f"🚫 {label} — {e}")
             return _Outcome(UNSUPPORTED, False, str(e))
+        except TryLater as e:
+            # A host refusing for now (MEGA's transfer quota): the retry
+            # queue tries again later.
+            await say(f"⏳ {label} — {e}")
+            return _Outcome(ERROR, True, str(e))
         except aiohttp.ClientResponseError as e:
             logging.warning("ingest: download of %s failed HTTP %s",
                             att.filename, e.status)
@@ -1055,9 +1564,9 @@ class IndexBot(discord.Client):
             # going to start existing later.
             return _Outcome(ERROR, e.status >= 500 or e.status == 429, reason)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-            logging.warning("ingest: transfer of %s failed: %s",
-                            att.filename, type(e).__name__)
-            reason = f"network error during transfer ({type(e).__name__})"
+            logging.warning("ingest: %s of %s failed: %s: %s", step,
+                            att.filename, type(e).__name__, e)
+            reason = f"network error during {step} ({type(e).__name__})"
             await say(f"❌ {label} — {reason}")
             return _Outcome(ERROR, True, reason)
         except Exception as e:
@@ -1083,8 +1592,8 @@ class IndexBot(discord.Client):
         await say(f"❌ {label} — {reason}")
         return _Outcome(ERROR, result.retryable, reason)
 
-    @staticmethod
-    def _duplicate_note(result):
+    @classmethod
+    def _duplicate_note(cls, result):
         """Human line for a rejected duplicate.
 
         The index names the item the file collided with, so say which one
@@ -1093,7 +1602,11 @@ class IndexBot(discord.Client):
         Discord channel is the wrong place to learn what is sitting in
         someone else's private library.
         """
-        dup = result.duplicate
+        return cls._describe_duplicate(result.duplicate)
+
+    @staticmethod
+    def _describe_duplicate(dup):
+        """_duplicate_note for the index's description of the item."""
         if not dup or not dup.get('filepath'):
             if dup and dup.get('is_private'):
                 return (f"already indexed as a private item "

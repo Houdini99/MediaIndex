@@ -9,8 +9,8 @@ bots_common/parsing.py and is re-exported below.
 # Shared with the other bot — see bots_common/parsing.py. Re-exported so
 # callers keep using `parsing.<name>`.
 from bots_common.parsing import (  # noqa: F401
-    extract_urls, file_ext, format_progress, media_url_info, merge_tags,
-    parse_message_tags, split_tags, strip_urls,
+    extract_urls, file_ext, format_duration, format_progress, media_url_info,
+    merge_tags, parse_message_tags, split_tags, strip_urls,
 )
 
 

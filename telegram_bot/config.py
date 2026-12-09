@@ -56,6 +56,19 @@ UNLINKED_NOTICE_EVERY = env.num('TELEGRAM_UNLINKED_NOTICE_EVERY', 3600)
 # get the container's IP banned for 24h, so never retry hot.
 AUTH_RETRY_SECONDS = env.num('AUTH_RETRY_SECONDS', 900)
 
+# Items that fail for a *transient* reason (index login backing off, a
+# network error, a 5xx from the source, MEGA's transfer quota) are queued
+# in Redis and retried with exponential backoff instead of being dropped.
+# 'false' disables. Same meaning as the DISCORD_INGEST_RETRY_* variables.
+INGEST_RETRY = env.flag('TELEGRAM_INGEST_RETRY', True)
+INGEST_RETRY_ATTEMPTS = env.num('TELEGRAM_INGEST_RETRY_ATTEMPTS', 5, int)
+# How often the queue is drained; also the floor on how quickly a retry
+# can happen once due.
+INGEST_RETRY_POLL = env.num('TELEGRAM_INGEST_RETRY_POLL', 30)
+# First retry delay; doubles per attempt up to INGEST_RETRY_MAX_DELAY.
+INGEST_RETRY_DELAY = env.num('TELEGRAM_INGEST_RETRY_DELAY', 60)
+INGEST_RETRY_MAX_DELAY = env.num('TELEGRAM_INGEST_RETRY_MAX_DELAY', 3600)
+
 # Optional local Bot API server (github.com/tdlib/telegram-bot-api). Empty
 # uses api.telegram.org, where getFile refuses anything over 20 MB — a
 # hard cap on what this bot can ingest, while the web form and WebDAV have
@@ -83,7 +96,8 @@ MAX_DOWNLOAD_BYTES = int(env.num('TELEGRAM_MAX_DOWNLOAD_MB',
 #   * a URL that already names a media file ('…/cat.gif') is streamed
 #     straight to disk by download.py, capped at TELEGRAM_LINK_MAX_MB;
 #   * anything else is offered to yt-dlp (resolver.py), which downloads it
-#     only when a real, non-generic extractor claims the URL.
+#     when a real, non-generic extractor claims the URL, or when a probe
+#     with the generic extractor finds exactly one video on the page.
 #
 # Both are attacker-influenced fetches made from inside the stack's
 # networks, which is why the sender has to be a *linked index user* before
@@ -93,9 +107,15 @@ LINKS_ENABLED = env.flag('TELEGRAM_LINKS', True)
 # Cap on a direct media-link download. Checked against Content-Length up
 # front and against the running total during the transfer.
 LINK_MAX_BYTES = int(env.num('TELEGRAM_LINK_MAX_MB', 512) * 1e6)
-# Files taken from one Bunkr album link, in album order (images and videos
-# only; each still counts against TELEGRAM_LINK_MAX_MB). 0 turns albums off.
+# Files taken from one Bunkr album or MEGA folder link, in order (images
+# and videos only; each still counts against TELEGRAM_LINK_MAX_MB). 0 turns
+# albums and folders off.
 ALBUM_MAX_FILES = max(0, env.num('TELEGRAM_ALBUM_MAX_FILES', 20, int))
+# MEGA files come through this Real-Debrid account when it is set, else
+# straight from MEGA (see bots_common/env.realdebrid_token) — and only ever
+# through the Cloudflare WARP proxy below; without one, Real-Debrid is off.
+REAL_DEBRID_API_KEY = env.realdebrid_token()
+REAL_DEBRID_PROXY = env.realdebrid_proxy()
 # yt-dlp resolver for platform links (YouTube, TikTok, …): the
 # TELEGRAM_YTDLP* variables, read and documented in bots_common/env.py.
 _ytdlp = env.ytdlp_settings('TELEGRAM')
@@ -106,6 +126,12 @@ YTDLP_MAX_DURATION = _ytdlp.max_duration
 YTDLP_COOKIES = _ytdlp.cookies
 YTDLP_QUALITY = _ytdlp.quality
 YTDLP_POT_PROVIDER = _ytdlp.pot_provider
+# Links per message that no yt-dlp site claims and whose HEAD answer is not
+# media, checked for a video with yt-dlp's generic extractor anyway — a
+# page with its own <video> player. Metadata only, public addresses only;
+# 0 turns it off. Each check may take YTDLP_PROBE_TIMEOUT seconds.
+YTDLP_MAX_PROBES = max(0, env.num('TELEGRAM_YTDLP_MAX_PROBES', 4, int))
+YTDLP_PROBE_TIMEOUT = env.num('TELEGRAM_YTDLP_PROBE_TIMEOUT', 45)
 
 # What the index accepts, so an unsupported file is refused here instead
 # of after a wasted download and upload.
@@ -114,5 +140,10 @@ ALLOWED_EXT = parsing.ALLOWED_EXT
 
 # Redis key prefixes (bot-owned; the web app never touches these).
 PENDING_KEY = 'telegram:pending'
+# MEGA links that came without their key, waiting for the sender to send
+# it (same TTL and cap as PENDING_KEY).
+KEYLESS_KEY = 'telegram:keyless'
+# Redis key of the retry queue (bots_common/retry.py).
+RETRY_KEY = 'telegram:ingest_retry'
 FLAG_KEY = 'telegram:flags'
 NOTICE_KEY = 'telegram:notice'

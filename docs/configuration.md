@@ -104,7 +104,9 @@ See [Discord bot](discord-bot.md) for what each feature does, and
 | `DISCORD_LOOKUP_TTL` | no | `60` | Seconds the bot caches which index account a Discord user is linked to. |
 | `DISCORD_FORWARD_TAG_WAIT` | no | `15` | Seconds an untagged forward waits for a follow-up message with its tags. `0` doesn't wait. |
 | `DISCORD_LINK_MAX_MB` | no | `512` | Size limit for a file downloaded from a link or an embed, in MB. Attachments are limited by Discord's own upload limit instead. |
-| `DISCORD_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) link, in album order. `0` turns albums off. |
+| `DISCORD_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files still work). |
+| `REAL_DEBRID_API_KEY` | no | — | Private API token of a [Real-Debrid](https://real-debrid.com/apitoken) account. [MEGA](link-downloads.md#mega) files then come through Real-Debrid first, and straight from MEGA when it can't help. Both bots read this one variable; set it once. |
+| `REAL_DEBRID_PROXY` | no | `http://warp:8080` in the compose file, empty in the code | The [Cloudflare WARP proxy](link-downloads.md#real-debrid-through-cloudflare-warp) every Real-Debrid request goes through. Empty turns Real-Debrid off even with a token: it is never reached from the server's own address. Must be an `http://` URL. |
 | `DISCORD_LOG_CHANNEL_ID` | no | — | Channel for status lines (startup, each ingest result, failures). Unset turns it off; a value that is not a number stops the bot at startup. |
 | `DISCORD_NOTIFY_THUMBNAIL_ONLY` | no | `false` | `true` always attaches the thumbnail to an announcement, never the original file. |
 
@@ -167,6 +169,11 @@ See [Telegram bot](telegram-bot.md) and [Link downloads](link-downloads.md).
 | `TELEGRAM_PENDING_TTL` | no | `86400` | Seconds media sent without tags waits for them before it is forgotten. |
 | `TELEGRAM_PENDING_MAX` | no | `100` | Items one user may have waiting for tags; the oldest is dropped beyond that. |
 | `TELEGRAM_UNLINKED_NOTICE_EVERY` | no | `3600` | An unlinked sender is told why nothing happens at most once per this many seconds. |
+| `TELEGRAM_INGEST_RETRY` | no | `true` | Queue items that failed for a temporary reason and try them again. |
+| `TELEGRAM_INGEST_RETRY_ATTEMPTS` | no | `5` | Retries before giving up. |
+| `TELEGRAM_INGEST_RETRY_DELAY` | no | `60` | First retry delay in seconds; it doubles with each attempt. |
+| `TELEGRAM_INGEST_RETRY_MAX_DELAY` | no | `3600` | Longest delay between retries, in seconds. |
+| `TELEGRAM_INGEST_RETRY_POLL` | no | `30` | Seconds between checks of the retry queue. |
 | `TELEGRAM_LOOKUP_TTL` | no | `60` | Seconds the bot caches which index account a Telegram user is linked to. *Not in the compose file.* |
 
 **Links**
@@ -175,13 +182,17 @@ See [Telegram bot](telegram-bot.md) and [Link downloads](link-downloads.md).
 |---|---|---|---|
 | `TELEGRAM_LINKS` | no | `true` | Download links sent to the bot. `false` ignores links. |
 | `TELEGRAM_LINK_MAX_MB` | no | `512` | Size limit for a link that points straight at a file, in MB. |
-| `TELEGRAM_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) link, in album order. `0` turns albums off. |
+| `TELEGRAM_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files still work). |
+| `REAL_DEBRID_API_KEY` | no | — | The same Real-Debrid token as the Discord bot's (one variable for both); see [MEGA](link-downloads.md#mega). |
+| `REAL_DEBRID_PROXY` | no | `http://warp:8080` in the compose file | The same WARP proxy as the Discord bot's. |
 | `TELEGRAM_YTDLP` | no | `true` | Download links to video sites with yt-dlp. `false` keeps direct file links working. |
 | `TELEGRAM_YTDLP_MAX_MB` | no | `512` | Size limit for one downloaded video, in MB. |
 | `TELEGRAM_YTDLP_QUALITY` | no | `1080` | Highest resolution: `best`, `2160`, `1440`, `1080`, `720` or `480`. |
 | `TELEGRAM_YTDLP_STALL_TIMEOUT` | no | `120` | Abort a download after this many seconds without progress. |
 | `TELEGRAM_YTDLP_MAX_DURATION` | no | `1800` | Abort a link that is still not downloading after this many seconds. |
 | `TELEGRAM_YTDLP_POT_PROVIDER` | no | `http://bgutil:4416` in the compose file, empty in the code | Address of the `bgutil` PO-token server. Empty turns it off. |
+| `TELEGRAM_YTDLP_MAX_PROBES` | no | `4` | Links per message that no yt-dlp site claims and that serve no file, checked for a video on the page anyway. `0` turns this off. |
+| `TELEGRAM_YTDLP_PROBE_TIMEOUT` | no | `45` | Seconds one such check may take. |
 | `TELEGRAM_YTDLP_COOKIES` | no | — | In-container path of a `cookies.txt` for sites with no stored login. You mount the file yourself. |
 
 ## Telegram Bot API server (`telegram-bot-api`)
@@ -200,6 +211,7 @@ leave those as they are.
 |---|---|---|
 | `YTDLP_REFRESH` | both bots | Any new value makes the build install the newest yt-dlp instead of reusing a cached layer. `./build.sh` passes the current time. |
 | `DENO_VERSION`, `DENO_SHA256_X86_64`, `DENO_SHA256_AARCH64` | both bots | The pinned deno release yt-dlp uses for YouTube, and its checksums. To upgrade, change all three; the sums are in the release's `deno-<arch>-unknown-linux-gnu.zip.sha256sum` files. |
+| `WGCF_VERSION`, `WIREPROXY_VERSION` | warp | The pinned [wgcf](https://github.com/ViRb3/wgcf) and [wireproxy](https://github.com/windtf/wireproxy) releases, built from source. |
 
 ## Settings in the code
 

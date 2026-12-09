@@ -36,70 +36,78 @@ def to_unsigned(value):
 
 
 # ── Hash index: writes ─────────────────────────────────────────────────────
-def store_hashes(media_id, frames, source, algo_ver, width, height, bytes_,
-                 ftype):
-    """Replace every stored frame hash for one media row.
+_UPSERT_META = (
+    "INSERT INTO media.media_hash_meta "
+    "(media_id, source, algo_ver, frames, width, height, bytes, ftype, hashed_at, error) "
+    "SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,%s "
+    "WHERE EXISTS (SELECT 1 FROM media.media WHERE id=%s) "
+    "ON CONFLICT (media_id) DO UPDATE SET "
+    "source=EXCLUDED.source, algo_ver=EXCLUDED.algo_ver, "
+    "frames=EXCLUDED.frames, width=EXCLUDED.width, height=EXCLUDED.height, "
+    "bytes=EXCLUDED.bytes, ftype=EXCLUDED.ftype, "
+    "hashed_at=EXCLUDED.hashed_at, error=EXCLUDED.error")
+_INSERT_FRAME = (
+    "INSERT INTO media.media_hash (media_id, frame_idx, phash, dhash, ahash) "
+    "SELECT %s,%s,%s,%s,%s WHERE EXISTS (SELECT 1 FROM media.media WHERE id=%s)")
 
-    `frames` is a list of (phash, dhash, ahash) unsigned 64-bit tuples in
-    sample order.
+# Every fingerprint is computed from the original file now; the column is
+# kept for the rows written before that, when the thumbnail was an option.
+SOURCE = 'file'
+
+
+def _write_results(conn, hashed, failed, algo_ver):
+    now = db_now()
+    ids = [r[0] for r in hashed] + [r[0] for r in failed]
+    conn.execute("DELETE FROM media.media_hash WHERE media_id = ANY(%s)", (ids,))
+    cur = conn.cursor()
+    frames = [(mid, idx, to_signed(p), to_signed(d), to_signed(a), mid)
+              for mid, rows, *_rest in hashed
+              for idx, (p, d, a) in enumerate(rows)]
+    if frames:
+        cur.executemany(_INSERT_FRAME, frames)
+    meta = [(mid, SOURCE, algo_ver, len(rows), width, height, bytes_, ftype,
+             now, None, mid)
+            for mid, rows, width, height, bytes_, ftype in hashed]
+    meta += [(mid, SOURCE, algo_ver, 0, None, None, None, ftype, now,
+              (error or '')[:500], mid)
+             for mid, ftype, error in failed]
+    if meta:
+        cur.executemany(_UPSERT_META, meta)
+
+
+def store_results(hashed, failed, algo_ver):
+    """Write a batch of scan results in one transaction.
+
+    `hashed` holds (media_id, frames, width, height, bytes, ftype) with
+    `frames` a list of (phash, dhash, ahash) unsigned 64-bit tuples in
+    sample order; `failed` holds (media_id, ftype, error). Each item's
+    previous fingerprint is replaced. A failure keeps a meta row (frames=0,
+    `error` set) so incremental scans do not retry a broken file on every
+    run, and drops the item's stale frames so it cannot keep matching under
+    an old fingerprint.
+
+    An item deleted while the scan was running is skipped rather than
+    failing the batch on its foreign key. Should the batch fail anyway, it
+    is retried item by item so one bad row cannot lose the others.
     """
-    with db_conn() as conn:
-        conn.execute("DELETE FROM media.media_hash WHERE media_id=%s", (media_id,))
-        conn.cursor().executemany(
-            "INSERT INTO media.media_hash (media_id, frame_idx, phash, dhash, ahash) "
-            "VALUES (%s,%s,%s,%s,%s)",
-            [(media_id, idx, to_signed(p), to_signed(d), to_signed(a))
-             for idx, (p, d, a) in enumerate(frames)])
-        conn.execute(
-            "INSERT INTO media.media_hash_meta "
-            "(media_id, source, algo_ver, frames, width, height, bytes, ftype, hashed_at, error) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL) "
-            "ON CONFLICT (media_id) DO UPDATE SET "
-            "source=EXCLUDED.source, algo_ver=EXCLUDED.algo_ver, "
-            "frames=EXCLUDED.frames, width=EXCLUDED.width, height=EXCLUDED.height, "
-            "bytes=EXCLUDED.bytes, ftype=EXCLUDED.ftype, "
-            "hashed_at=EXCLUDED.hashed_at, error=NULL",
-            (media_id, source, algo_ver, len(frames), width, height, bytes_,
-             ftype, db_now()))
-
-
-def store_hash_error(media_id, source, algo_ver, ftype, error):
-    """Record a media row that could not be fingerprinted.
-
-    The meta row is kept (with frames=0) so incremental scans do not retry
-    a permanently broken file on every run; its stale frame hashes, if any,
-    are dropped so it cannot keep matching under an old fingerprint.
-    """
-    with db_conn() as conn:
-        conn.execute("DELETE FROM media.media_hash WHERE media_id=%s", (media_id,))
-        conn.execute(
-            "INSERT INTO media.media_hash_meta "
-            "(media_id, source, algo_ver, frames, ftype, hashed_at, error) "
-            "VALUES (%s,%s,%s,0,%s,%s,%s) "
-            "ON CONFLICT (media_id) DO UPDATE SET "
-            "source=EXCLUDED.source, algo_ver=EXCLUDED.algo_ver, frames=0, "
-            "ftype=EXCLUDED.ftype, hashed_at=EXCLUDED.hashed_at, error=EXCLUDED.error",
-            (media_id, source, algo_ver, ftype, db_now(), (error or '')[:500]))
-
-
-def clear_hash_index():
-    """Drop the whole fingerprint index (the "rehash everything" path)."""
-    with db_conn() as conn:
-        conn.execute("DELETE FROM media.media_hash")
-        conn.execute("DELETE FROM media.media_hash_meta")
-
-
-def forget_hashes(media_ids):
-    """Drop the fingerprints of specific rows so the next incremental scan
-    computes them afresh — used when a row's thumbnail (the default hash
-    source) has been re-rendered and the stored hashes describe the old
-    image."""
-    if not media_ids:
+    if not hashed and not failed:
         return
-    ids = list(media_ids)
-    with db_conn() as conn:
-        conn.execute("DELETE FROM media.media_hash WHERE media_id = ANY(%s)", (ids,))
-        conn.execute("DELETE FROM media.media_hash_meta WHERE media_id = ANY(%s)", (ids,))
+    try:
+        with db_conn() as conn:
+            _write_results(conn, hashed, failed, algo_ver)
+        return
+    except Exception:
+        _log.warning("dupes: batch write of %d result(s) failed; retrying one "
+                     "by one", len(hashed) + len(failed), exc_info=True)
+    for one_hashed, one_failed in ([([r], []) for r in hashed]
+                                   + [([], [r]) for r in failed]):
+        try:
+            with db_conn() as conn:
+                _write_results(conn, one_hashed, one_failed, algo_ver)
+        except Exception:
+            mid = (one_hashed or one_failed)[0][0]
+            _log.warning("dupes: could not store the result for media %s",
+                         mid, exc_info=True)
 
 
 # ── Hash index: reads ──────────────────────────────────────────────────────
@@ -123,15 +131,16 @@ def count_public_media_by_type():
             "GROUP BY ftype").fetchall())
 
 
-def fetch_hashed_ids(source, algo_ver):
-    """Ids already fingerprinted at this source and algorithm version —
-    including ones recorded as errors, which must not be retried every
-    run."""
+def fetch_index_state(algo_ver):
+    """(fingerprinted, failed): the ids with a usable fingerprint at this
+    algorithm version, and the ids recorded as unreadable at it. A scan
+    skips both unless told to retry the failures."""
     with db_conn() as conn:
         rows = conn.execute(
-            "SELECT media_id FROM media.media_hash_meta "
-            "WHERE source=%s AND algo_ver=%s", (source, algo_ver)).fetchall()
-    return {r[0] for r in rows}
+            "SELECT media_id, error IS NOT NULL FROM media.media_hash_meta "
+            "WHERE algo_ver=%s", (algo_ver,)).fetchall()
+    ok = {mid for mid, failed in rows if not failed}
+    return ok, {mid for mid, failed in rows if failed}
 
 
 def fetch_index(algo_ver):
@@ -322,12 +331,16 @@ def quarantine_summary():
 # ── Scan job ───────────────────────────────────────────────────────────────
 _JOB_COLUMNS = (
     "id, state, params, total, processed, hashed, skipped, failed, "
-    "cancel_requested, error, started_by, started_at, heartbeat, finished_at"
+    "cancel_requested, error, started_by, started_at, heartbeat, finished_at, "
+    "detail"
 )
 
 
-def claim_job(params, total, user_id):
+def claim_job(params, total, user_id, skipped=0, detail=None):
     """Insert a running job unless one is already running.
+
+    `total` is the number of items the scan will fingerprint and `skipped`
+    the number already up to date, which the scan leaves alone.
 
     Returns the job id, or None when another worker holds the slot. The
     WHERE NOT EXISTS guard covers the common case without raising; the
@@ -340,25 +353,29 @@ def claim_job(params, total, user_id):
         with db_conn() as conn:
             row = conn.execute(
                 "INSERT INTO media.dupe_job "
-                "(state, params, total, started_by, started_at, heartbeat) "
-                "SELECT 'running', %s, %s, %s, %s, %s "
+                "(state, params, total, skipped, detail, started_by, started_at, heartbeat) "
+                "SELECT 'running', %s, %s, %s, %s, %s, %s, %s "
                 "WHERE NOT EXISTS (SELECT 1 FROM media.dupe_job WHERE state='running') "
                 "RETURNING id",
-                (params, total, user_id, db_now(), db_now())).fetchone()
+                (params, total, skipped, detail, user_id, db_now(),
+                 db_now())).fetchone()
             return row[0] if row else None
     except errors.UniqueViolation:
         return None
 
 
-def update_job_progress(job_id, processed, hashed, skipped, failed):
-    """Write counters and heartbeat; returns True while the job should keep
-    running (i.e. no cancel was requested and the row is still 'running')."""
+def update_job_progress(job_id, processed, hashed, skipped, failed,
+                        detail=None):
+    """Write counters, live detail (JSON) and heartbeat; returns True while
+    the job should keep running (i.e. no cancel was requested and the row
+    is still 'running')."""
     with db_conn() as conn:
         row = conn.execute(
             "UPDATE media.dupe_job SET processed=%s, hashed=%s, skipped=%s, "
-            "failed=%s, heartbeat=%s WHERE id=%s "
+            "failed=%s, detail=COALESCE(%s, detail), heartbeat=%s WHERE id=%s "
             "RETURNING cancel_requested, state",
-            (processed, hashed, skipped, failed, db_now(), job_id)).fetchone()
+            (processed, hashed, skipped, failed, detail, db_now(),
+             job_id)).fetchone()
     return bool(row) and not row[0] and row[1] == 'running'
 
 

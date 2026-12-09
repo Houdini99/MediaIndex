@@ -1,0 +1,32 @@
+{# Fingerprint failures panel of the Duplicates page; also served by
+   /admin/duplicates/panels. Empty when nothing failed. #}
+{% if errors %}
+<div class="admin-section">
+  <div class="admin-section-head">
+    <div class="admin-section-title">Could not be read <span class="count-badge">{{ errors|length }}</span></div>
+    <div class="dupe-head-actions">
+      <form method="post" action="{{ url_for('admin.duplicates_scan') }}" class="inline-form" id="retryForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
+        <input type="hidden" name="retry_failed" value="1"/>
+        <button type="submit" class="btn btn-ghost btn-sm">Try these again</button>
+      </form>
+    </div>
+  </div>
+  <p class="admin-note">Scans skip these until you try them again. A file that is damaged or in a format the decoder can't read will fail again.</p>
+  <div class="tag-result-scroll">
+    <table class="admin-table">
+      <thead><tr><th>ID</th><th>File</th><th>Type</th><th>Error</th></tr></thead>
+      <tbody>
+        {% for mid, filepath, ftype, error, when in errors %}
+        <tr>
+          <td class="cell-title"><a href="{{ url_for('media.serve_media', fname=filepath|basename) }}" target="_blank" rel="noopener">#{{ mid }}</a></td>
+          <td class="mono" data-label="File">{{ filepath|basename }}</td>
+          <td data-label="Type">{{ ftype or '—' }}</td>
+          <td class="mono" data-label="Error">{{ error }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}

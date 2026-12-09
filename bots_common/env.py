@@ -89,6 +89,27 @@ class YtdlpSettings:
                       for f in dataclasses.fields(cls)})
 
 
+def realdebrid_token():
+    """REAL_DEBRID_API_KEY: the private API token of a Real-Debrid
+    account (https://real-debrid.com/apitoken). One variable for both
+    bots, without a prefix: it is one account. MEGA files download
+    through it, and straight from MEGA when it is empty or Real-Debrid
+    can't (bots_common/realdebrid.py)."""
+    return os.environ.get('REAL_DEBRID_API_KEY', '').strip()
+
+
+def realdebrid_proxy():
+    """REAL_DEBRID_PROXY: the Cloudflare WARP proxy every Real-Debrid
+    request goes through (the stack's `warp` service,
+    http://warp:8080). Empty keeps Real-Debrid off even with a token:
+    it is never reached from the server's own address."""
+    proxy = os.environ.get('REAL_DEBRID_PROXY', '').strip()
+    if proxy and not proxy.startswith(('http://', 'https://')):
+        raise RuntimeError(f"REAL_DEBRID_PROXY must be an http:// proxy "
+                           f"URL, got {proxy!r}")
+    return proxy
+
+
 def ytdlp_settings(prefix):
     """The {prefix}_YTDLP* variables, e.g. DISCORD_YTDLP_QUALITY for
     prefix 'DISCORD'."""

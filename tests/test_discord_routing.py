@@ -388,6 +388,20 @@ def test_every_planned_link_gets_its_own_outcome(bot, ytdlp):
     assert ytdlp.probes == [ARTICLE]
 
 
+def test_a_retry_resolves_only_the_links_that_did_not_settle(bot, ytdlp):
+    done = set()
+    run(bot._resolve_and_ingest(FakeMessage(), [YOUTUBE], [], done))
+    assert done == {botmod._settled_key(YOUTUBE)}
+
+    ytdlp.calls.clear()
+    ytdlp.probes.clear()
+    handled, outcomes = run(bot._resolve_and_ingest(
+        FakeMessage(), [YOUTUBE, ARTICLE], [], done))
+    assert handled is True and len(outcomes) == 1
+    assert ytdlp.probes == [ARTICLE]
+    assert all(YOUTUBE not in str(call) for call in ytdlp.calls)
+
+
 def test_the_progress_marker_is_cleared_even_when_a_resolve_raises(bot,
                                                                    ytdlp):
     async def boom(url, probe, message, tags):

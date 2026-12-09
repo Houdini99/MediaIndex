@@ -1,4 +1,7 @@
 discord.py==2.7.1
+# AES for MEGA links: names and files are decrypted in the bot
+# (bots_common/mega.py). Same pin as the web app's.
+cryptography==50.0.0
 redis==5.2.1
 # yt-dlp, yt-dlp-ejs and the bgutil PO-token plugin are NOT installed by
 # this file: pip's layer is cached on its contents, so a line here would

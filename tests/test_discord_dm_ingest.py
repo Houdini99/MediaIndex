@@ -77,6 +77,10 @@ class FakeIndex:
         self.cooldown = 0.0           # seconds the client still refuses
         self.lookups = []
         self.uploads = []
+        self.sources = []
+        self.known = {}               # source id -> duplicate description
+        self.known_error = None
+        self.asked = []               # each known_sources call's ids
         self.codes = {}               # code -> username it links to
         self.redeemed = []
 
@@ -98,8 +102,16 @@ class FakeIndex:
             raise self.lookup_error
         return self.links.get(discord_id)
 
-    async def upload(self, path, filename, tags, **kw):
+    async def known_sources(self, sources):
+        sources = sorted(sources)
+        self.asked.append(sources)
+        if self.known_error is not None:
+            raise self.known_error
+        return {s: self.known[s] for s in sources if s in self.known}
+
+    async def upload(self, path, filename, tags, source=None, **kw):
         self.uploads.append(kw)
+        self.sources.append(source)
         return self.result
 
 
@@ -108,9 +120,16 @@ class FakeQueue:
         self.calls = []
 
     async def schedule(self, channel_id, message_id, reason, attempts=0,
-                       tags=None):
+                       tags=None, keys=None, done=None):
         self.calls.append(reason)
+        self.done = set(done or ())
         return 60
+
+    async def queued(self, channel_id, message_id):
+        return False
+
+    async def drop(self, channel_id, message_id):
+        return False
 
 
 def dm(author_id=42, content='', mid=500):
@@ -136,6 +155,8 @@ def bot(monkeypatch):
     b = botmod.IndexBot.__new__(botmod.IndexBot)
     b.user = types.SimpleNamespace(id=1)
     b.index = FakeIndex(links={42: 'alice'})
+    b._pending_keys = {}
+    b._running, b._stopped = {}, {}
     b._retry = FakeQueue()
     b.guild = FakeGuild({42: types.SimpleNamespace(
         id=42, roles=[role(5, 'Verified')])})
@@ -168,7 +189,7 @@ def bot(monkeypatch):
 def handle(bot, message):
     """The real _handle_message (the fixture stubs it for the gate tests),
     with source discovery forbidden: these cases must stop before it."""
-    async def gather(message):
+    async def gather(message, keys=None):
         raise AssertionError("nothing may be gathered for this DM")
 
     bot._gather_sources = gather
@@ -280,7 +301,7 @@ def test_nothing_is_tried_while_the_client_cools_down(bot):
     arrives during it is queued, not downloaded or uploaded."""
     bot.index.cooldown = 600
 
-    async def gather(message):
+    async def gather(message, keys=None):
         return [_att()], '', []
 
     bot._gather_sources = gather

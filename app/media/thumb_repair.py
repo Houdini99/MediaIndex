@@ -14,8 +14,8 @@ is repointed at it, then the old file is deleted. Rewriting `<hash>.png` in
 place would reach nobody: /thumbs/ is served `immutable` for a year, so a
 browser that had already seen the old image would keep it.
 
-The duplicate finder hashes thumbnails by default, so a re-rendered row's
-fingerprints are dropped too; the next incremental scan recomputes them.
+The duplicate finder fingerprints original files, never thumbnails, so a
+re-rendered thumbnail leaves the row's fingerprint alone.
 """
 import logging
 import os
@@ -28,7 +28,6 @@ from ..config import Config
 from ..files import remove_if_exists
 from .crypto import encrypt_file, plaintext_copy, strip_enc
 from .db import get_image_rows, media_path, replace_thumb, thumb_path
-from .dupes_db import forget_hashes
 from .processing import thumbnail_image, versioned_thumb_name
 
 #: EXIF tag id of Orientation. 1 (or absent) means "stored upright".
@@ -98,8 +97,6 @@ def rerender_image_thumb(mid, filepath, thumb, key):
         return None, 'media file missing'
     with _plaintext(src, key, mid) as plain:
         new, reason = _swap_in(plain, os.path.basename(thumb), key, mid)
-    if new:
-        forget_hashes([mid])
     return new, reason
 
 
@@ -143,7 +140,6 @@ def repair_rotated_thumbs(dry_run=False, everything=False):
         if not new:
             skipped.append((mid, reason))
             continue
-        forget_hashes([mid])
         repaired.append((mid, old, new, orientation))
     if repaired and not dry_run:
         logging.info("thumb_repair: re-rendered %d image thumbnail(s)",

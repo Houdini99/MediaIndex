@@ -1,36 +1,46 @@
 /* Admin → Near Duplicates.
  *
- * The page shell is server-rendered; this drives the two live parts:
- *   - the scan progress bar, polled from /admin/duplicates/status because a
- *     scan outlives the request that started it (and may be running in the
- *     other gunicorn worker);
+ * The page shell is server-rendered; this drives the live parts:
+ *   - the scan: started with fetch() and followed by polling
+ *     /admin/duplicates/status, because a scan outlives the request that
+ *     started it (and may be running in the other gunicorn worker);
  *   - the result grid, fetched from /admin/duplicates/groups whenever the
- *     match settings change, so re-grouping never costs a page reload.
+ *     match settings change, so re-grouping never costs a page reload;
+ *   - resolving and dismissing in place, each with an Undo, and the
+ *     quarantine / dismissed / failures panels refreshed from
+ *     /admin/duplicates/panels afterwards.
  *
  * Every node carrying user-controlled text (tags, filenames, usernames) is
- * built with textContent — never innerHTML.
+ * built with textContent — never innerHTML. The panels are server-rendered
+ * HTML from our own templates, which escape everything they print.
  */
 document.addEventListener('DOMContentLoaded', () => {
-    const groupsEl   = document.getElementById('groups');
-    const emptyEl    = document.getElementById('groupsEmpty');
-    const noteEl     = document.getElementById('groupsNote');
-    const countEl    = document.getElementById('groupCount');
-    const pagerEl    = document.getElementById('pager');
-    const pageLabel  = document.getElementById('pageLabel');
-    const matchForm  = document.getElementById('matchForm');
-    const progress   = document.getElementById('progress');
-    const fill       = document.getElementById('progressFill');
-    const meta       = document.getElementById('progressMeta');
-    const scanBtn    = document.getElementById('scanBtn');
-    const cancelBtn  = document.getElementById('cancelBtn');
-    const mergeTags  = document.getElementById('mergeTags');
-    const exportBtn  = document.getElementById('exportBtn');
-    const thresholdInput = document.getElementById('thresholdInput');
-    const thresholdNote  = document.getElementById('thresholdNote');
+    const $ = id => document.getElementById(id);
+    const groupsEl   = $('groups');
+    const emptyEl    = $('groupsEmpty');
+    const noteEl     = $('groupsNote');
+    const countEl    = $('groupCount');
+    const pagerEl    = $('pager');
+    const matchForm  = $('matchForm');
+    const scanForm   = $('scanForm');
+    const scanBtn    = $('scanBtn');
+    const cancelBtn  = $('cancelBtn');
+    const refreshBtn = $('refreshBtn');
+    const mergeTags  = $('mergeTags');
+    const exportBtn  = $('exportBtn');
+    const thresholdValue = $('thresholdValue');
+    const thresholdRange = $('thresholdRange');
+    const thresholdNote  = $('thresholdNote');
+
+    const TYPE_LABEL = { image: 'photo', gif: 'GIF', video: 'video' };
 
     let page = 1;
     let pollTimer = null;
     let wasRunning = false;
+    let lastStatus = null;
+    let loadedAtHashed = null;   // coverage.hashed when the grid was loaded
+    let groupsRequest = 0;       // drops responses that arrive out of order
+    let pending = parseInt($('coverageLine').dataset.pending || '0', 10);  // not fingerprinted yet
 
     // ── helpers ───────────────────────────────────────────────────────────
     function el(tag, className, text) {
@@ -40,84 +50,171 @@ document.addEventListener('DOMContentLoaded', () => {
         return node;
     }
 
-    /* Thin local wrapper: every call site here destructures { ok, data },
-     * so the envelope stays even though the request itself is shared. */
+    /* Every call site here destructures { ok, data }, so the envelope stays
+     * even though the request itself is shared. */
     function postJSON(url, body) {
         return MI.postJSON(url, body)
-            .then(r => r.json().then(data => ({ ok: r.ok, data })));
+            .then(r => r.json().catch(() => ({})).then(data => ({ ok: r.ok, data })));
     }
+
+    const nf = new Intl.NumberFormat();
+    const num = n => nf.format(n || 0);
 
     function fmtDuration(seconds) {
         if (seconds === null || seconds === undefined) return '—';
-        const s = Math.round(seconds);
-        if (s < 60) return s + 's';
+        const s = Math.max(0, Math.round(seconds));
+        if (s < 60) return `${s}s`;
         const m = Math.floor(s / 60);
         return m < 60 ? `${m}m ${s % 60}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
     }
 
+    function fmtEta(seconds) {
+        if (seconds === null || seconds === undefined) return '';
+        if (seconds < 10) return 'almost done';
+        if (seconds < 60) return `about ${Math.ceil(seconds / 5) * 5}s left`;
+        const m = Math.round(seconds / 60);
+        return m < 60 ? `about ${m} min left` : `about ${fmtDuration(seconds)} left`;
+    }
+
+    function fmtAgo(iso) {
+        if (!iso) return '';
+        const s = (Date.now() - new Date(iso).getTime()) / 1000;
+        if (s < 60) return 'just now';
+        if (s < 3600) return `${Math.round(s / 60)} min ago`;
+        if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+        return new Date(iso).toLocaleDateString();
+    }
+
     /* Match settings live in the query string, so a reload — or a shared
      * link — reproduces exactly the view being looked at. */
+    const DEFAULTS = JSON.parse(matchForm.dataset.defaults || '{}');
+
     function currentParams() {
-        const params = new URLSearchParams(window.location.search);
-        new FormData(matchForm).forEach((value, key) => params.set(key, value));
-        if (!matchForm.cross_uploader_only.checked) params.delete('cross_uploader_only');
+        const params = new URLSearchParams();
+        const data = new FormData(matchForm);
+        Object.keys(DEFAULTS).forEach(key => {
+            const value = data.get(key);
+            if (value !== null && String(value) !== DEFAULTS[key]) params.set(key, value);
+        });
+        const types = data.getAll('type');
+        if (types.length && types.length < 3) params.set('types', types.join(','));
+        if (matchForm.cross_uploader_only.checked) params.set('cross_uploader_only', '1');
         return params;
     }
 
     function syncUrl(params) {
         const query = params.toString();
         window.history.replaceState({}, '', query ? `?${query}` : window.location.pathname);
-        if (exportBtn) exportBtn.href = `/admin/duplicates/export.csv?${query}`;
+        exportBtn.href = `/admin/duplicates/export.csv${query ? `?${query}` : ''}`;
+    }
+
+    function setThreshold(bits, fromPreset) {
+        thresholdValue.value = bits;
+        thresholdRange.value = bits;
+        thresholdNote.textContent = `${bits} of 64 bits`;
+        if (!fromPreset) {
+            matchForm.querySelectorAll('input[name="preset"]').forEach(r => {
+                r.checked = String(r.value) === String(bits);
+            });
+        }
+    }
+
+    // ── stats & side panels ───────────────────────────────────────────────
+    function renderStats(stats) {
+        countEl.textContent = num(stats.groups);
+        countEl.classList.toggle('ok', stats.groups === 0);
+        $('statGroups').textContent = num(stats.groups);
+        $('statRedundant').textContent = num(stats.redundant);
+        $('statWasted').textContent = stats.wasted_h;
+    }
+
+    /* After a resolve/dismiss/undo: fresh totals without re-drawing the grid
+     * (that would throw away the Undo links). */
+    function refreshStats() {
+        const params = currentParams();
+        fetch(`/admin/duplicates/groups?${params.toString()}`)
+            .then(r => r.json())
+            .then(payload => renderStats(payload.stats))
+            .catch(() => {});
+    }
+
+    function refreshPanels() {
+        fetch('/admin/duplicates/panels')
+            .then(r => r.json())
+            .then(data => {
+                $('quarantinePanel').innerHTML = data.quarantine;
+                $('dismissedPanel').innerHTML = data.dismissed;
+                $('errorsPanel').innerHTML = data.errors;
+                $('statQuarantined').textContent = num(data.quarantine_count);
+                $('statQuarantinedLabel').textContent = `In quarantine · ${data.quarantine_size}`;
+            })
+            .catch(() => {});
     }
 
     // ── result grid ───────────────────────────────────────────────────────
-    function itemTile(group, item) {
-        const tile = el('div', 'dupe-item' + (item.suggested ? ' suggested' : ''));
+    function best(items, fn) {
+        return Math.max(...items.map(fn));
+    }
+
+    function itemTile(group, item, bests) {
+        const tile = el('div', 'dupe-item' + (item.id === group.keeper_id ? ' keeper' : ''));
         tile.dataset.id = item.id;
 
         const thumbWrap = el('label', 'dupe-thumb-wrap');
+        thumbWrap.title = 'Keep this one';
         if (item.thumb_url) {
             const img = el('img', 'dupe-thumb');
             img.loading = 'lazy';
             img.src = item.thumb_url;
-            img.alt = `media ${item.id}`;
+            img.alt = `#${item.id}`;
             thumbWrap.appendChild(img);
         } else {
-            thumbWrap.appendChild(el('div', 'dupe-thumb dupe-thumb-missing', 'no thumb'));
+            thumbWrap.appendChild(el('div', 'dupe-thumb dupe-thumb-missing', 'no preview'));
         }
-
         const keep = el('input', 'dupe-keep');
         keep.type = 'radio';
         keep.name = `keep-${group.key}`;
         keep.value = item.id;
         keep.checked = item.id === group.keeper_id;
-        keep.title = 'Keep this one';
+        keep.setAttribute('aria-label', `Keep #${item.id}`);
         thumbWrap.appendChild(keep);
-        if (item.suggested) thumbWrap.appendChild(el('span', 'dupe-best', '★ best'));
+        thumbWrap.appendChild(el('span', 'dupe-keep-tag', 'Keep'));
+        if (item.ftype === 'video') thumbWrap.appendChild(el('span', 'dupe-play', '▶'));
         tile.appendChild(thumbWrap);
 
         const body = el('div', 'dupe-item-body');
         const head = el('div', 'dupe-item-head');
         head.appendChild(el('span', 'dupe-id', `#${item.id}`));
-        head.appendChild(el('span', 'dupe-type', item.ftype));
-        if (item.frames > 1) head.appendChild(el('span', 'dupe-type', `${item.frames} frames`));
+        head.appendChild(el('span', 'dupe-type', TYPE_LABEL[item.ftype] || item.ftype));
+        if (item.suggested) {
+            head.appendChild(el('span', 'dupe-match best', '★ best copy'));
+        } else {
+            const match = el('span', 'dupe-match', `${item.similarity}% match`);
+            match.title = 'How closely this matches the best copy';
+            head.appendChild(match);
+        }
         body.appendChild(head);
 
-        const dims = (item.width && item.height) ? `${item.width}×${item.height}` : 'unknown size';
-        body.appendChild(el('div', 'dupe-meta', `${dims} · ${item.size_h}`));
+        const dims = el('div', 'dupe-meta');
+        const pixels = (item.width || 0) * (item.height || 0);
+        const res = el('span', pixels && pixels === bests.pixels ? 'dupe-top' : '',
+            (item.width && item.height) ? `${item.width}×${item.height}` : 'unknown size');
+        dims.appendChild(res);
+        dims.appendChild(document.createTextNode(' · '));
+        dims.appendChild(el('span', item.bytes && item.bytes === bests.bytes ? 'dupe-top' : '', item.size_h));
+        body.appendChild(dims);
         body.appendChild(el('div', 'dupe-meta', `${item.uploader} · ${(item.upload_date || '').slice(0, 10)}`));
+        if (item.subset) body.appendChild(el('div', 'dupe-meta dupe-warn', 'part of a longer clip'));
 
         const tags = el('div', 'dupe-tags', item.tags || '(no tags)');
         tags.title = item.tags || '';
         body.appendChild(tags);
 
-        const links = el('div', 'dupe-links');
-        const open = el('a', 'dupe-link', 'Open file');
+        const open = el('a', 'dupe-link', 'Open ↗');
         open.href = item.media_url;
         open.target = '_blank';
         open.rel = 'noopener';
-        links.appendChild(open);
-        body.appendChild(links);
+        body.appendChild(open);
 
         tile.appendChild(body);
         return tile;
@@ -126,114 +223,156 @@ document.addEventListener('DOMContentLoaded', () => {
     function groupCard(group) {
         const card = el('div', 'dupe-group');
         card.dataset.key = group.key;
+        const bests = {
+            pixels: best(group.items, it => (it.width || 0) * (it.height || 0)),
+            bytes: best(group.items, it => it.bytes || 0),
+        };
 
         const head = el('div', 'dupe-group-head');
         const title = el('div', 'dupe-group-title');
         title.appendChild(el('span', 'dupe-similarity', `${group.similarity}% alike`));
         title.appendChild(el('span', 'dupe-group-sub',
-            `${group.size} items · ${group.wasted_h} reclaimable · distance ${group.distance}`));
+            `${group.size} copies · ${group.wasted_h} to free`));
         head.appendChild(title);
-
         const badges = el('div', 'dupe-badges');
-        group.types.forEach(t => badges.appendChild(el('span', 'dupe-badge', t)));
+        group.types.forEach(t => badges.appendChild(el('span', 'dupe-badge', TYPE_LABEL[t] || t)));
         if (group.cross_uploader) badges.appendChild(el('span', 'dupe-badge warn', 'different uploaders'));
-        if (group.has_subset) badges.appendChild(el('span', 'dupe-badge warn', 'subset match'));
         head.appendChild(badges);
         card.appendChild(head);
 
         const items = el('div', 'dupe-items');
-        group.items.forEach(item => items.appendChild(itemTile(group, item)));
+        group.items.forEach(item => items.appendChild(itemTile(group, item, bests)));
         card.appendChild(items);
 
         const actions = el('div', 'dupe-group-actions');
-        const resolve = el('button', 'btn btn-primary btn-sm', 'Keep selected · quarantine the rest');
+        const resolve = el('button', 'btn btn-primary btn-sm');
         resolve.type = 'button';
-        resolve.addEventListener('click', () => resolveGroup(card, group, resolve));
         actions.appendChild(resolve);
-
         const dismiss = el('button', 'btn btn-ghost btn-sm', 'Not duplicates');
         dismiss.type = 'button';
-        dismiss.addEventListener('click', () => dismissGroup(card, group, dismiss));
         actions.appendChild(dismiss);
-
         const status = el('span', 'dupe-group-status');
         actions.appendChild(status);
         card.appendChild(actions);
+
+        function keeperId() {
+            const chosen = card.querySelector('.dupe-keep:checked');
+            return chosen ? parseInt(chosen.value, 10) : group.keeper_id;
+        }
+        function labelResolve() {
+            const others = group.ids.length - 1;
+            resolve.textContent = `Keep #${keeperId()} · quarantine ${others} other${others === 1 ? '' : 's'}`;
+            card.querySelectorAll('.dupe-item').forEach(tile => {
+                tile.classList.toggle('keeper', parseInt(tile.dataset.id, 10) === keeperId());
+            });
+        }
+        items.addEventListener('change', labelResolve);
+        labelResolve();
+
+        resolve.addEventListener('click', () => resolveGroup(card, group, keeperId(), status, [resolve, dismiss]));
+        dismiss.addEventListener('click', () => dismissGroup(card, group, status, [resolve, dismiss]));
         return card;
     }
 
-    function resolveGroup(card, group, button) {
-        const chosen = card.querySelector('.dupe-keep:checked');
-        if (!chosen) return;
-        const keepId = parseInt(chosen.value, 10);
-        const losers = group.ids.filter(id => id !== keepId);
-        if (!window.confirm(
-            `Quarantine ${losers.length} item(s) and keep #${keepId}?\n\n` +
-            'Nothing is deleted yet — quarantined items are tagged and listed ' +
-            'below, where they can be restored or permanently deleted.')) return;
+    /* Replace a handled card with a one-line summary and an Undo. */
+    function settle(card, group, message, undo) {
+        const done = el('div', 'dupe-group dupe-group-done');
+        done.appendChild(el('span', 'dupe-done-text', message));
+        const undoBtn = el('button', 'btn btn-ghost btn-sm', 'Undo');
+        undoBtn.type = 'button';
+        undoBtn.addEventListener('click', () => {
+            undoBtn.disabled = true;
+            undo().then(ok => {
+                if (!ok) {
+                    undoBtn.disabled = false;
+                    return;
+                }
+                done.replaceWith(groupCard(group));
+                refreshStats();
+                refreshPanels();
+            });
+        });
+        done.appendChild(undoBtn);
+        card.replaceWith(done);
+        refreshStats();
+        refreshPanels();
+        offerNextPage();
+    }
 
-        button.disabled = true;
-        const status = card.querySelector('.dupe-group-status');
-        status.textContent = 'Quarantining…';
+    function failed(status, buttons, message) {
+        status.textContent = message;
+        status.classList.add('error');
+        buttons.forEach(b => { b.disabled = false; });
+    }
+
+    function resolveGroup(card, group, keepId, status, buttons) {
+        const losers = group.ids.filter(id => id !== keepId);
+        buttons.forEach(b => { b.disabled = true; });
+        status.classList.remove('error');
+        status.textContent = 'Moving to quarantine…';
         postJSON('/admin/duplicates/resolve', {
             keep_id: keepId,
             ids: group.ids,
-            merge_tags: mergeTags ? mergeTags.checked : false,
+            merge_tags: mergeTags.checked,
             distance: Math.round(group.distance),
         }).then(({ ok, data }) => {
-            if (!ok) {
-                status.textContent = data.error || 'failed';
-                button.disabled = false;
-                return;
-            }
-            card.classList.add('resolved');
-            status.textContent = `${data.quarantined} quarantined` +
-                (data.failed ? `, ${data.failed} failed` : '') + ' — reload to refresh the list';
-        }).catch(() => {
-            status.textContent = 'request failed';
-            button.disabled = false;
-        });
+            if (!ok) return failed(status, buttons, data.error || 'Could not resolve this group.');
+            settle(card, group,
+                `Kept #${keepId}. ${data.quarantined} moved to quarantine` +
+                (data.failed ? ` (${data.failed} failed)` : '') + '.',
+                () => postJSON('/admin/duplicates/quarantine/restore', {
+                    ids: losers, keep_id: keepId, merged_tags: data.merged_tags || [],
+                }).then(({ ok: undone }) => undone));
+        }).catch(() => failed(status, buttons, 'Request failed.'));
     }
 
-    function dismissGroup(card, group, button) {
-        if (!window.confirm('Mark these as NOT duplicates? They will be excluded from future groupings.')) return;
-        button.disabled = true;
-        const status = card.querySelector('.dupe-group-status');
+    function dismissGroup(card, group, status, buttons) {
+        buttons.forEach(b => { b.disabled = true; });
+        status.classList.remove('error');
         postJSON('/admin/duplicates/dismiss', { ids: group.ids }).then(({ ok, data }) => {
-            if (!ok) {
-                status.textContent = data.error || 'failed';
-                button.disabled = false;
-                return;
-            }
-            card.classList.add('resolved');
-            status.textContent = `${data.dismissed} pair(s) dismissed`;
-        }).catch(() => {
-            status.textContent = 'request failed';
-            button.disabled = false;
-        });
+            if (!ok) return failed(status, buttons, data.error || 'Could not dismiss this group.');
+            settle(card, group, `Marked ${group.size} items as not duplicates.`,
+                () => postJSON('/admin/duplicates/undismiss', { ids: group.ids })
+                    .then(({ ok: undone }) => undone));
+        }).catch(() => failed(status, buttons, 'Request failed.'));
+    }
+
+    /* Once every card on the page is handled, offer the next batch: the
+     * handled groups are gone server-side, so "the same page" is new. */
+    function offerNextPage() {
+        if (groupsEl.querySelector('.dupe-group:not(.dupe-group-done)')) return;
+        if ($('nextBatch')) return;
+        const more = el('button', 'btn btn-primary btn-sm', 'Show the next groups');
+        more.id = 'nextBatch';
+        more.type = 'button';
+        more.addEventListener('click', () => loadGroups());
+        const wrap = el('div', 'dupe-next');
+        wrap.appendChild(more);
+        groupsEl.appendChild(wrap);
     }
 
     function renderGroups(payload) {
         groupsEl.innerHTML = '';
         const groups = payload.groups || [];
-        countEl.textContent = payload.stats.groups;
-        countEl.classList.toggle('ok', payload.stats.groups === 0);
+        page = payload.page || 1;
+        renderStats(payload.stats);
 
-        document.getElementById('statGroups').textContent = payload.stats.groups;
-        document.getElementById('statRedundant').textContent = payload.stats.redundant;
-        document.getElementById('statWasted').textContent = payload.stats.wasted_h;
-
-        noteEl.hidden = !payload.truncated;
+        const notes = [];
         if (payload.truncated) {
-            noteEl.textContent = 'Too many candidate pairs to compare exhaustively — ' +
-                'the list is partial. Lower the max distance for a complete result.';
+            notes.push('Too many possible matches to compare them all, so this list is incomplete. ' +
+                       'Choose a stricter setting for a complete result.');
         }
+        if (pending > 0 && payload.stats.compared) {
+            notes.push(`${num(pending)} item(s) are not fingerprinted yet and can't show up here until they are scanned.`);
+        }
+        noteEl.hidden = !notes.length;
+        noteEl.textContent = notes.join(' ');
 
         if (!groups.length) {
             emptyEl.hidden = false;
             emptyEl.textContent = payload.stats.compared
-                ? `No near-duplicates among ${payload.stats.compared} fingerprinted item(s) at this setting. Try a higher max distance.`
-                : 'No fingerprints yet — build the index first.';
+                ? `No duplicates among ${num(payload.stats.compared)} fingerprinted item(s) at this setting.`
+                : 'Nothing is fingerprinted yet. Start a scan above.';
             pagerEl.hidden = true;
             return;
         }
@@ -241,79 +380,208 @@ document.addEventListener('DOMContentLoaded', () => {
         groups.forEach(group => groupsEl.appendChild(groupCard(group)));
 
         pagerEl.hidden = payload.pages <= 1;
-        pageLabel.textContent = `Page ${payload.page} of ${payload.pages}`;
-        document.getElementById('prevPage').disabled = payload.page <= 1;
-        document.getElementById('nextPage').disabled = !payload.has_more;
+        $('pageLabel').textContent = `Page ${payload.page} of ${payload.pages}`;
+        $('prevPage').disabled = payload.page <= 1;
+        $('nextPage').disabled = !payload.has_more;
     }
 
     function loadGroups() {
         const params = currentParams();
         syncUrl(params);
         params.set('page', page);
+        const ticket = ++groupsRequest;
         countEl.textContent = '…';
+        groupsEl.classList.add('loading');
+        refreshBtn.hidden = true;
+        loadedAtHashed = lastStatus ? lastStatus.coverage.hashed : null;
         fetch(`/admin/duplicates/groups?${params.toString()}`)
             .then(r => r.json())
-            .then(renderGroups)
+            .then(payload => { if (ticket === groupsRequest) renderGroups(payload); })
             .catch(() => {
+                if (ticket !== groupsRequest) return;
                 emptyEl.hidden = false;
-                emptyEl.textContent = 'Could not load groups.';
-            });
+                emptyEl.textContent = 'Could not load the groups. Reload the page to try again.';
+            })
+            .finally(() => { if (ticket === groupsRequest) groupsEl.classList.remove('loading'); });
     }
 
     // ── scan progress ─────────────────────────────────────────────────────
-    function renderStatus(status) {
-        document.getElementById('statIndexed').textContent = status.coverage.hashed;
-        document.getElementById('statPending').textContent = status.coverage.pending;
+    function renderCoverage(cov) {
+        pending = cov.pending;
+        $('statIndexed').textContent = num(cov.hashed);
+        $('statIndexedLabel').textContent = `Fingerprinted of ${num(cov.total)}`;
+        let line;
+        if (!cov.total) line = 'The public library is empty.';
+        else if (!cov.hashed && !cov.failed) line = `None of the ${num(cov.total)} public items is fingerprinted yet.`;
+        else if (cov.pending) line = `${num(cov.pending)} of ${num(cov.total)} items are not fingerprinted yet.`;
+        else line = `All ${num(cov.total)} public items are fingerprinted.`;
+        if (cov.failed) line += ` ${num(cov.failed)} could not be read (listed at the bottom).`;
+        $('coverageLine').textContent = line;
+        scanBtn.textContent = !cov.hashed ? 'Scan library'
+            : cov.pending ? `Scan ${num(cov.pending)} new item${cov.pending === 1 ? '' : 's'}`
+            : 'Scan for new items';
+    }
 
+    function renderRunning(status) {
+        const fill = $('progressFill');
+        const todo = status.todo || {};
+        const done = status.done || {};
+        let title = status.phase === 'videos' ? 'Fingerprinting videos…' : 'Fingerprinting photos and GIFs…';
+        if (status.cancel_requested) title = 'Stopping…';
+        if (status.stalled) title = 'The scan is not responding…';
+        $('progressTitle').textContent = title;
+        $('progressPct').textContent = `${Math.floor(status.percent)}%`;
+        fill.style.width = `${status.percent}%`;
+        fill.classList.toggle('stalled', !!status.stalled);
+        fill.classList.remove('error');
+
+        const counts = [];
+        if (todo.still) counts.push(`Photos & GIFs ${num(done.still)} / ${num(todo.still)}`);
+        if (todo.video) counts.push(`Videos ${num(done.video)} / ${num(todo.video)}`);
+        if (status.failed) counts.push(`${num(status.failed)} could not be read`);
+        if (status.skipped) counts.push(`${num(status.skipped)} already done`);
+        $('progressCounts').textContent = counts.join(' · ');
+
+        const timing = [`${fmtDuration(status.elapsed)} elapsed`];
+        if (status.rate) timing.push(`${status.rate >= 10 ? Math.round(status.rate) : status.rate} items/s`);
+        if (status.eta !== null && !status.cancel_requested) timing.push(fmtEta(status.eta));
+        $('progressTiming').textContent = timing.join(' · ');
+
+        const now = (status.current || []).filter(c => c.ftype === 'video' || c.secs >= 2);
+        $('progressNow').textContent = status.stalled
+            ? 'No progress report for a while. If the server restarted, the scan is closed out within 2 minutes; scan again to continue where it stopped.'
+            : now.length
+                ? 'Working on ' + now.map(c => `#${c.id} (${TYPE_LABEL[c.ftype] || c.ftype}, ${fmtDuration(c.secs)})`).join(', ')
+                : '';
+    }
+
+    function renderFinished(status) {
+        const banner = $('scanResult');
+        if (!status.job_id || status.state === 'idle') {
+            banner.hidden = true;
+            return;
+        }
+        const when = fmtAgo(status.finished_at);
+        const took = status.elapsed !== null ? ` in ${fmtDuration(status.elapsed)}` : '';
+        let text;
+        let tone = '';
+        if (status.state === 'done') {
+            text = `Last scan finished ${when}${took}: ${num(status.hashed)} fingerprinted`;
+            if (status.failed) text += `, ${num(status.failed)} could not be read`;
+            text += '.';
+        } else if (status.state === 'cancelled') {
+            text = `Last scan was stopped ${when} after ${num(status.processed)} of ${num(status.total)} items. ` +
+                   ((status.options || {}).rehash
+                       ? 'The items it did not reach keep their previous fingerprint.'
+                       : 'Their fingerprints are kept; scan again to do the rest.');
+            tone = 'warn';
+        } else {
+            text = `Last scan stopped ${when}: ${status.error || 'unknown error'}. ` +
+                   'Everything fingerprinted until then is kept; scan again to continue.';
+            tone = 'error';
+        }
+        banner.className = `dupe-banner ${tone}`;
+        banner.textContent = text;
+        banner.hidden = false;
+    }
+
+    function renderStatus(status) {
+        lastStatus = status;
+        if (loadedAtHashed === null) loadedAtHashed = status.coverage.hashed;
+        renderCoverage(status.coverage);
         const running = !!status.running;
-        progress.hidden = !running && status.state !== 'error';
+        $('progress').hidden = !running;
         cancelBtn.hidden = !running;
+        cancelBtn.disabled = running && status.cancel_requested;
         scanBtn.disabled = running;
+        scanForm.querySelectorAll('input[type="checkbox"]').forEach(box => { box.disabled = running; });
 
         if (running) {
-            fill.style.width = `${status.percent}%`;
-            fill.classList.remove('error');
-            meta.textContent =
-                `${status.processed} / ${status.total} · ${status.hashed} hashed · ` +
-                `${status.skipped} already indexed · ${status.failed} failed · ` +
-                `elapsed ${fmtDuration(status.elapsed)} · ETA ${fmtDuration(status.eta)}` +
-                (status.cancel_requested ? ' · cancelling…' : '');
-        } else if (status.state === 'error') {
-            fill.style.width = '100%';
-            fill.classList.add('error');
-            meta.textContent = `Scan failed: ${status.error || 'unknown error'}`;
+            renderRunning(status);
+            $('scanResult').hidden = true;
+            // New fingerprints may hold new groups: offer them without
+            // re-drawing a grid the admin may be working through.
+            refreshBtn.hidden = loadedAtHashed === null || status.coverage.hashed === loadedAtHashed;
+        } else {
+            renderFinished(status);
         }
 
         if (wasRunning && !running) {
             // A finished scan changes the index — pull fresh groups.
-            wasRunning = false;
+            page = 1;
             loadGroups();
+            refreshPanels();
         }
         wasRunning = running;
+        schedulePoll(running ? 1000 : 15000);
+    }
+
+    function schedulePoll(delay) {
         clearTimeout(pollTimer);
-        pollTimer = setTimeout(pollStatus, running ? 2000 : 15000);
+        pollTimer = setTimeout(pollStatus, document.hidden ? Math.max(delay, 30000) : delay);
     }
 
     function pollStatus() {
         fetch('/admin/duplicates/status')
-            .then(r => r.json())
+            .then(r => {
+                if (!r.ok) throw new Error(r.status);
+                return r.json();
+            })
             .then(renderStatus)
-            .catch(() => { pollTimer = setTimeout(pollStatus, 15000); });
+            .catch(() => schedulePoll(5000));
     }
 
-    cancelBtn.addEventListener('click', () => {
-        cancelBtn.disabled = true;
-        postJSON('/admin/duplicates/cancel', {}).finally(() => {
-            cancelBtn.disabled = false;
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) pollStatus();
+    });
+
+    scanForm.addEventListener('submit', e => {
+        e.preventDefault();
+        scanBtn.disabled = true;
+        $('scanResult').hidden = true;
+        postJSON('/admin/duplicates/scan', {
+            rehash: scanForm.rehash.checked,
+            retry_failed: scanForm.retry_failed.checked,
+        }).then(({ data }) => {
+            if (data.status) renderStatus(data.status);
+            if (data.started) {
+                scanForm.rehash.checked = false;
+                scanForm.retry_failed.checked = false;
+                scanForm.querySelector('details').open = false;
+                return;
+            }
+            scanBtn.disabled = false;
+            const banner = $('scanResult');
+            banner.className = 'dupe-banner';
+            banner.textContent = data.message || 'The scan did not start.';
+            banner.hidden = false;
+        }).catch(() => {
+            scanBtn.disabled = false;
             pollStatus();
         });
     });
 
+    cancelBtn.addEventListener('click', () => {
+        cancelBtn.disabled = true;
+        $('progressTitle').textContent = 'Stopping…';
+        postJSON('/admin/duplicates/cancel', {}).finally(pollStatus);
+    });
+
+    /* "Try these again" in the failures panel, which is re-rendered from
+     * the server — hence the delegated listener. */
+    document.addEventListener('submit', e => {
+        if (e.target.id !== 'retryForm') return;
+        e.preventDefault();
+        scanForm.retry_failed.checked = true;
+        scanForm.requestSubmit();
+        window.scrollTo({ top: $('scanSection').offsetTop - 80, behavior: 'smooth' });
+    });
+
     // ── bulk resolve, always previewed ────────────────────────────────────
-    document.getElementById('resolveAllBtn').addEventListener('click', () => {
+    $('resolveAllBtn').addEventListener('click', () => {
         const params = {};
         currentParams().forEach((value, key) => { params[key] = value; });
-        const merge = mergeTags ? mergeTags.checked : false;
+        const merge = mergeTags.checked;
         postJSON('/admin/duplicates/resolve-all', { params, merge_tags: merge, dry_run: true })
             .then(({ data }) => {
                 if (!data.quarantined) {
@@ -321,15 +589,21 @@ document.addEventListener('DOMContentLoaded', () => {
                     return;
                 }
                 if (!window.confirm(
-                    `Keep the suggested best copy in each of ${data.groups} group(s) and ` +
-                    `quarantine ${data.quarantined} duplicate(s), freeing about ${data.bytes_h} once purged?\n\n` +
-                    'Nothing is deleted by this step.')) return;
+                    `Keep the ★ best copy in each of ${num(data.groups)} group(s) and ` +
+                    `move ${num(data.quarantined)} duplicate(s) to the quarantine? ` +
+                    `Deleting them later frees about ${data.bytes_h}.\n\n` +
+                    'Nothing is deleted by this step, and every item can be restored.')) return;
                 return postJSON('/admin/duplicates/resolve-all',
                                 { params, merge_tags: merge, dry_run: false })
                     .then(({ data: done }) => {
-                        window.alert(`${done.quarantined} item(s) quarantined` +
-                                     (done.failed ? `, ${done.failed} failed` : '') + '.');
-                        window.location.reload();
+                        const banner = $('resolveResult');
+                        banner.hidden = false;
+                        banner.textContent = `${num(done.quarantined)} item(s) moved to the quarantine` +
+                            (done.failed ? `, ${num(done.failed)} failed` : '') +
+                            '. Review them below, then restore or delete them there.';
+                        page = 1;
+                        loadGroups();
+                        refreshPanels();
                     });
             })
             .catch(() => window.alert('Request failed.'));
@@ -337,30 +611,33 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ── wiring ────────────────────────────────────────────────────────────
     matchForm.addEventListener('submit', e => e.preventDefault());
-    matchForm.addEventListener('change', () => { page = 1; loadGroups(); });
-    if (thresholdInput) {
-        thresholdInput.addEventListener('input', () => {
-            thresholdNote.textContent = `${thresholdInput.value} bits`;
-        });
-    }
-    document.getElementById('prevPage').addEventListener('click', () => {
-        if (page > 1) { page--; loadGroups(); }
+    matchForm.addEventListener('change', e => {
+        $('resolveResult').hidden = true;
+        // Showing no type at all would be an empty page: keep the last one.
+        if (e.target.name === 'type' && !matchForm.querySelector('input[name="type"]:checked')) {
+            e.target.checked = true;
+            return;
+        }
+        if (e.target.name === 'preset') setThreshold(e.target.value, true);
+        if (e.target === thresholdRange) setThreshold(thresholdRange.value, false);
+        page = 1;
+        loadGroups();
     });
-    document.getElementById('nextPage').addEventListener('click', () => {
-        page++; loadGroups();
+    thresholdRange.addEventListener('input', () => {
+        thresholdNote.textContent = `${thresholdRange.value} of 64 bits`;
+    });
+    refreshBtn.addEventListener('click', () => loadGroups());
+    $('prevPage').addEventListener('click', () => {
+        if (page > 1) { page--; loadGroups(); window.scrollTo({ top: $('resultsSection').offsetTop - 80 }); }
+    });
+    $('nextPage').addEventListener('click', () => {
+        page++;
+        loadGroups();
+        window.scrollTo({ top: $('resultsSection').offsetTop - 80 });
     });
 
-    // The scan form must post the *current* match settings too, so a scan
-    // started from a tweaked view comes back to that same view.
-    document.getElementById('scanForm').addEventListener('submit', () => {
-        const params = currentParams();
-        ['algo', 'threshold', 'min_group', 'sort'].forEach(name => {
-            const field = document.getElementById('scanForm').elements[name];
-            if (field && params.has(name)) field.value = params.get(name);
-        });
-    });
-
+    setThreshold(thresholdValue.value, false);
     syncUrl(currentParams());
-    loadGroups();
     pollStatus();
+    loadGroups();
 });

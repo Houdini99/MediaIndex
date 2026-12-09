@@ -155,6 +155,7 @@ services:
       - proxy
       # Needed to reach redis, which lives on `backend` only.
       - backend
+      - warp       # Real-Debrid, only through the WARP proxy
     volumes:
       # Thumbnails and originals are attached to Discord messages straight
       # from disk (/thumbs/ and /media/ on the web app require a login).
@@ -207,9 +208,17 @@ services:
       # Size cap (MB) for a file downloaded from a link or embed. Attachments
       # are bounded by Discord's own upload limit instead.
       - DISCORD_LINK_MAX_MB=${DISCORD_LINK_MAX_MB:-512}
-      # Files taken from one Bunkr album link, in album order (images and
-      # videos only, each within DISCORD_LINK_MAX_MB). 0 turns albums off.
+      # Files taken from one Bunkr album or MEGA folder link, in order
+      # (images and videos only, each within DISCORD_LINK_MAX_MB; a MEGA
+      # folder's sub-folders count too). 0 turns albums and folders off.
       - DISCORD_ALBUM_MAX_FILES=${DISCORD_ALBUM_MAX_FILES:-20}
+      # Real-Debrid API token for MEGA links (https://real-debrid.com/apitoken).
+      # MEGA files go through Real-Debrid first, else straight from MEGA
+      # (free quota). Real-Debrid is only ever reached through the `warp`
+      # service's Cloudflare WARP proxy, never from the server's own
+      # address. Empty = always straight from MEGA.
+      - REAL_DEBRID_API_KEY=${REAL_DEBRID_API_KEY:-}
+      - REAL_DEBRID_PROXY=http://warp:8080
       # Optional bot-logs channel: status lines for startup, each ingest
       # result, tag matches, and failures. Empty = disabled.
       - DISCORD_LOG_CHANNEL_ID=${DISCORD_LOG_CHANNEL_ID:-}
@@ -253,6 +262,7 @@ services:
       - web
       - redis
       - bgutil
+      - warp
   bgutil:
     # YouTube PO-token provider for both bots' yt-dlp (the bots carry its
     # plugin, bgutil-ytdlp-pot-provider). With it, most public YouTube
@@ -282,6 +292,42 @@ services:
       # internet (it fetches YouTube's BotGuard challenge), which `backend`
       # has; nothing outside this stack can reach it.
       - backend
+  warp:
+    # Cloudflare WARP as an HTTP proxy for both bots' Real-Debrid traffic,
+    # and nothing else (warp/Dockerfile, warp/entrypoint.sh). Real-Debrid
+    # refuses this server's own address and accepts WARP's. The bots only
+    # ever reach Real-Debrid through here (REAL_DEBRID_PROXY), and check
+    # with Cloudflare that this proxy really leads out through WARP before
+    # they use it. Without it, or with its tunnel down, they skip
+    # Real-Debrid and download MEGA files straight from MEGA.
+    #
+    # It leaves the host's network alone: the WireGuard tunnel runs in user
+    # space inside this container (no TUN device, no capability, no route),
+    # so only what is sent to this proxy goes through Cloudflare. When the
+    # tunnel is down, a request through it fails; it never leaves from the
+    # server's own address instead.
+    image: index-warp:latest
+    container_name: mediaindex-warp
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      # Its own network, shared with the two bots only, so nothing else in
+      # the stack can use the proxy. Never publish its port.
+      - warp
+    volumes:
+      # The WARP device registered on first start (its WireGuard key).
+      # Cloudflare rate-limits registrations, so it is kept.
+      - warp_data:/data
+    logging:
+      # wireproxy logs every handshake and health ping.
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "3"
   telegram-bot-api:
     # Telegram's own Bot API server, run locally. The whole reason it is
     # here: api.telegram.org refuses to serve a bot any file over 20 MB,
@@ -359,6 +405,7 @@ services:
     networks:
       - proxy      # reaches web:5001
       - backend    # reaches redis and telegram-bot-api
+      - warp       # Real-Debrid, only through the WARP proxy
     # Runs as the telegram-bot-api image's uid, not root. The server writes
     # downloaded files 0644 into a 0755 dir it owns, and this container
     # drops every capability including DAC_OVERRIDE — so as root it could
@@ -400,19 +447,33 @@ services:
       - TELEGRAM_PENDING_MAX=${TELEGRAM_PENDING_MAX:-100}
       - TELEGRAM_UNLINKED_NOTICE_EVERY=${TELEGRAM_UNLINKED_NOTICE_EVERY:-3600}
       - AUTH_RETRY_SECONDS=${AUTH_RETRY_SECONDS:-900}
+      # Items that failed for a temporary reason (a network error, MEGA's
+      # quota, the index restarting) are tried again later. 'false' turns
+      # that off. The first retry waits TELEGRAM_INGEST_RETRY_DELAY seconds,
+      # doubling each time up to TELEGRAM_INGEST_RETRY_MAX_DELAY.
+      - TELEGRAM_INGEST_RETRY=${TELEGRAM_INGEST_RETRY:-true}
+      - TELEGRAM_INGEST_RETRY_ATTEMPTS=${TELEGRAM_INGEST_RETRY_ATTEMPTS:-5}
+      - TELEGRAM_INGEST_RETRY_POLL=${TELEGRAM_INGEST_RETRY_POLL:-30}
+      - TELEGRAM_INGEST_RETRY_DELAY=${TELEGRAM_INGEST_RETRY_DELAY:-60}
+      - TELEGRAM_INGEST_RETRY_MAX_DELAY=${TELEGRAM_INGEST_RETRY_MAX_DELAY:-3600}
       # Local Bot API server. Empty falls back to api.telegram.org and its
       # 20 MB getFile ceiling; set to the sidecar to get 2000 MB.
       - TELEGRAM_API_BASE=${TELEGRAM_API_BASE-http://telegram-bot-api:8081}
       - TELEGRAM_API_WORK_DIR=/var/lib/telegram-bot-api
       # Links. Send the bot a URL and it downloads what the URL points at:
       # a direct media link is streamed to disk, anything else is offered
-      # to yt-dlp, which only accepts a URL a real (non-generic) extractor
-      # claims. 'false' turns the whole feature off; TELEGRAM_YTDLP=false
+      # to yt-dlp: a URL a real extractor claims, or a page with its own
+      # video player (probed first, as in discord-bot). 'false' turns the
+      # whole feature off; TELEGRAM_YTDLP=false
       # keeps direct file links and drops the resolver.
       - TELEGRAM_LINKS=${TELEGRAM_LINKS:-true}
       - TELEGRAM_LINK_MAX_MB=${TELEGRAM_LINK_MAX_MB:-512}
-      # Files taken from one Bunkr album link (see discord-bot). 0 = off.
+      # Files taken from one Bunkr album or MEGA folder link (see
+      # discord-bot). 0 = off.
       - TELEGRAM_ALBUM_MAX_FILES=${TELEGRAM_ALBUM_MAX_FILES:-20}
+      # Real-Debrid token for MEGA links, through WARP only (see discord-bot).
+      - REAL_DEBRID_API_KEY=${REAL_DEBRID_API_KEY:-}
+      - REAL_DEBRID_PROXY=http://warp:8080
       - TELEGRAM_YTDLP=${TELEGRAM_YTDLP:-true}
       - TELEGRAM_YTDLP_MAX_MB=${TELEGRAM_YTDLP_MAX_MB:-512}
       - TELEGRAM_YTDLP_STALL_TIMEOUT=${TELEGRAM_YTDLP_STALL_TIMEOUT:-120}
@@ -423,15 +484,20 @@ services:
       - TELEGRAM_YTDLP_COOKIES=${TELEGRAM_YTDLP_COOKIES:-}
       - TELEGRAM_YTDLP_QUALITY=${TELEGRAM_YTDLP_QUALITY:-1080}
       - TELEGRAM_YTDLP_POT_PROVIDER=${TELEGRAM_YTDLP_POT_PROVIDER-http://bgutil:4416}
+      # Pages no extractor claims, probed for a video (see discord-bot). 0 = never.
+      - TELEGRAM_YTDLP_MAX_PROBES=${TELEGRAM_YTDLP_MAX_PROBES:-4}
+      - TELEGRAM_YTDLP_PROBE_TIMEOUT=${TELEGRAM_YTDLP_PROBE_TIMEOUT:-45}
     depends_on:
       - web
       - redis
       - telegram-bot-api
       - bgutil
+      - warp
 volumes:
   redis_data:
   pg_data:
   telegram_api_data:
+  warp_data:
 
 networks:
   proxy:
@@ -440,4 +506,8 @@ networks:
   # that lives here: every container on a shared proxy network could reach
   # it.
   backend:
+    driver: bridge
+  # Just the WARP proxy and the two bots (see warp). A plain bridge, not
+  # internal: the proxy needs the internet to reach Cloudflare.
+  warp:
     driver: bridge

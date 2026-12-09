@@ -26,6 +26,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -79,6 +80,12 @@ class DownloadStalled(ResolveError):
 
     def __init__(self, reason):
         super().__init__(reason, emoji='❌', retryable=True)
+
+
+class DownloadCancelled(Exception):
+    """A download aborted from inside the progress hook because whoever
+    awaited it went away (resolve_async was cancelled: the Discord bot's
+    🛑). Not a ResolveError: nothing is reported, and nothing retries it."""
 
 
 def _short_error(exc):
@@ -365,6 +372,10 @@ def _progress_hook(url, ctl=None):
     multi-minute download must neither look like a hang nor log a line
     per chunk. 'finished' fires per stream (video, then audio).
 
+    When `ctl` carries a `'cancel'` threading.Event, a set one ends the
+    download at the next chunk (DownloadCancelled): a thread can't be
+    cancelled from outside, so this is how a stopped resolve stops.
+
     When `ctl` is given (a dict carrying `'stall'` seconds), the hook
     doubles as a stall watchdog: it resets a clock every time the byte
     count advances and raises DownloadStalled when no new bytes arrive
@@ -375,8 +386,11 @@ def _progress_hook(url, ctl=None):
     thread."""
     state = {'next': 0.0, 'advanced': None, 'bytes': -1}
     stall = ctl.get('stall') if ctl else None
+    cancel = ctl.get('cancel') if ctl else None
 
     def hook(d):
+        if cancel is not None and cancel.is_set():
+            raise DownloadCancelled("the download was stopped")
         status = d.get('status')
         if status == 'downloading':
             now = time.monotonic()
@@ -417,7 +431,7 @@ def _postprocessor_hook(url):
 
 
 def resolve(url, tmpdir, max_bytes, cookies=None, stall_timeout=None, *,
-            quality='best', pot_provider=None):
+            quality='best', pot_provider=None, cancel=None):
     """Download `url` via yt-dlp into `tmpdir`. Blocking — run in a
     thread. Returns a Resolved, or None when yt-dlp is not installed;
     every failure raises ResolveError.
@@ -437,13 +451,16 @@ def resolve(url, tmpdir, max_bytes, cookies=None, stall_timeout=None, *,
     that long, raising DownloadStalled — the transfer is killed from
     inside yt-dlp rather than left running. It watches *progress*, not
     total time, so big-but-healthy downloads are never cut off.
+
+    `cancel` (a threading.Event), once set, ends the download at its next
+    chunk with DownloadCancelled (see _progress_hook).
     """
     if yt_dlp is None:
         return None
     _sweep(tmpdir)
     token = uuid.uuid4().hex
     pattern = os.path.join(tmpdir, f'ytdlp-{token}.*')
-    ctl = {'stall': stall_timeout, 'stalled': False}
+    ctl = {'stall': stall_timeout, 'stalled': False, 'cancel': cancel}
     opts = {
         'outtmpl': os.path.join(tmpdir, f'ytdlp-{token}.%(ext)s'),
         # Best video+audio under the quality cap; ffmpeg (in the bot
@@ -496,16 +513,26 @@ async def resolve_async(url, login, settings, tmpdir=None):
     hanging during *extraction*: once bytes are moving, the stall
     watchdog takes over, and that watches progress rather than total
     time, so a large but healthy download is never cut off.
+
+    Cancelling it (the Discord bot's 🛑) can't stop the thread, so it tells
+    the download to end itself at its next chunk instead (see
+    _progress_hook); so does the hard ceiling.
     """
+    cancel = threading.Event()
     try:
         res = await asyncio.wait_for(
             asyncio.to_thread(resolve, url, tmpdir or tempfile.gettempdir(),
                               settings.max_bytes, login.path,
                               settings.stall_timeout,
                               quality=settings.quality,
-                              pot_provider=settings.pot_provider),
+                              pot_provider=settings.pot_provider,
+                              cancel=cancel),
             timeout=settings.max_duration)
+    except asyncio.CancelledError:
+        cancel.set()
+        raise
     except asyncio.TimeoutError:
+        cancel.set()
         logging.warning("resolver: exceeded the %gs hard ceiling for %s",
                         settings.max_duration, url)
         return Failure('❌', f"it hung for {settings.max_duration:g}s "
@@ -540,6 +567,9 @@ def _download(url, opts, ctl, pattern, max_bytes, stall_timeout):
                 return ydl.extract_info(url, download=True) or {}
         except Exception as e:
             _cleanup(pattern)
+            if ctl.get('cancel') is not None and ctl['cancel'].is_set():
+                logging.info("resolver: %s — stopped", url)
+                raise DownloadCancelled("the download was stopped") from e
             # yt-dlp may wrap the hook's DownloadStalled in its own error;
             # the ctl flag makes the stall unambiguous regardless.
             if ctl['stalled']:
@@ -599,7 +629,7 @@ def _finish(url, info, pattern, max_bytes, used_cookies):
         raise ResolveError(
             f"the video ({actual / 1e6:.0f} MB) is larger than the "
             f"{max_bytes / 1e6:.0f} MB cap")
-    site = (info.get('extractor_key') or '').lower() or None
+    site = _site_tag(url, info)
     name = _display_name(info, path)
     logging.info("resolver: %s → %s (%.1f MB)",
                  url, name, os.path.getsize(path) / 1e6)
@@ -639,9 +669,41 @@ def probe(url, cookies=None, pot_provider=None):
         count = len(entries) if isinstance(entries, list) \
             else info.get('playlist_count') or 0
         return Probe(info.get('title'), None, True, count)
-    has_video = any(f.get('vcodec') not in (None, 'none') and f.get('height')
-                    for f in info.get('formats') or ())
+    has_video = any(_is_video_format(f) for f in info.get('formats') or ())
     return Probe(info.get('title'), info.get('duration'), False, 0, has_video)
+
+
+#: yt-dlp's catch-all extractors, which name a technique, not a site.
+_GENERIC_EXTRACTORS = frozenset({'generic', 'html5mediaembed'})
+
+
+def _site_tag(url, info):
+    """The tag naming where a video came from: the extractor's name
+    ('youtube', 'tiktok'), or for a page only the generic extractor read,
+    the page's host ('example.com') — 'html5mediaembed' says nothing."""
+    site = (info.get('extractor_key') or '').lower()
+    if site in _GENERIC_EXTRACTORS:
+        host = (urllib.parse.urlsplit(url).hostname or '').lower()
+        site = host.removeprefix('www.')
+    return site or None
+
+
+#: Containers a format with no codec or size info is taken as video in.
+_VIDEO_EXTS = frozenset({'mp4', 'm4v', 'webm', 'mov', 'mkv', 'flv', 'avi',
+                         'ogv', '3gp', 'ts', 'mpg', 'mpeg', 'wmv'})
+_STREAM_PROTOCOLS = frozenset({'m3u8', 'm3u8_native', 'http_dash_segments'})
+
+
+def _is_video_format(f):
+    """Whether one of probe()'s formats is a video. A site extractor
+    reports the codec and size; a plain `<video><source src="….mp4">`
+    that the generic extractor scraped off a page has neither, only the
+    file, so its container (or an HLS/DASH stream) has to say it. Audio
+    is always marked `vcodec: 'none'`, so it never passes."""
+    if f.get('vcodec') == 'none':
+        return False
+    return bool(f.get('height')) or f.get('ext') in _VIDEO_EXTS \
+        or f.get('protocol') in _STREAM_PROTOCOLS
 
 
 def _final_path(info, pattern):

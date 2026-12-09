@@ -24,6 +24,12 @@ They share how that fetch is made —
     whose file needs a fresh token; fetch() asks for one right before the
     transfer (bots_common/bunkr.py, bots_common/filester.py). A Bunkr
     album is read into its files' links first (Downloader.read_albums).
+  * **MEGA.** A MEGA link is read into its file, or its folder's files,
+    first (Downloader.read_albums too). Each file then comes through
+    Real-Debrid when the bot has an account there — over Cloudflare WARP
+    only, the link included (bots_common/realdebrid.py) — and otherwise
+    straight from MEGA, decrypted on the way to disk
+    (bots_common/mega.py).
 
 — and the Downloader that owns the session both use. Each bot subclasses
 it with what it does around the fetch (the Discord bot re-signs an
@@ -35,7 +41,7 @@ import time
 
 import aiohttp
 
-from . import bunkr, filester, parsing, sniff
+from . import bunkr, filester, mega, parsing, sniff
 from .resolver import PROGRESS_INTERVAL
 
 #: Content types that mean "you got the web page, not the file".
@@ -68,6 +74,12 @@ class NotAFile(Exception):
     is shown to the sender."""
 
 
+class TryLater(Exception):
+    """The host refuses for now — a download quota, a rate limit,
+    maintenance — and the same download can work later. The message is
+    shown to the sender."""
+
+
 class Downloader:
     """Owns a bot's download session for the bot's lifetime.
 
@@ -76,8 +88,11 @@ class Downloader:
     free functions.
     """
 
-    def __init__(self):
+    def __init__(self, debrid=None):
         self._session = None
+        # A realdebrid.RealDebrid when REAL_DEBRID_API_KEY is set: MEGA
+        # files come through it (see fetch).
+        self.debrid = debrid
 
     def session(self):
         """Lazy aiohttp session. No total timeout — a 400 MB video takes as
@@ -112,35 +127,58 @@ class Downloader:
         return {url: hit for url, hit in zip(urls, found) if hit}
 
     async def read_albums(self, urls, allowed_ext, limit):
-        """{url: bunkr.Album} for the Bunkr album links among `urls` — the
-        first sniff.MAX_PER_MESSAGE distinct ones, read in parallel, one
-        request each. An album's files are ordinary Bunkr file links, so
-        they download through fetch like any other link; `limit` caps how
-        many are taken from each album."""
-        albums = [url for url in dict.fromkeys(urls)
-                  if bunkr.is_album_link(url)][:sniff.MAX_PER_MESSAGE]
-        if not albums:
+        """{url: albums.Album} for the links among `urls` that stand for
+        files to be read first, in message order and read in parallel, one
+        request each:
+
+          * Bunkr albums — the first sniff.MAX_PER_MESSAGE of them;
+          * MEGA links that carry their key — the first
+            mega.MAX_PER_MESSAGE: a folder becomes its files at every
+            depth, a file an Album of one, not `grouped`.
+
+        The files are links fetch downloads like any other. `limit` caps
+        how many are taken from each album or folder; 0 turns both off,
+        while a single MEGA file is still read."""
+        urls = list(dict.fromkeys(urls))
+        albums = set([url for url in urls if limit
+                      and bunkr.is_album_link(url)][:sniff.MAX_PER_MESSAGE])
+        megas = set([url for url in urls if (link := mega.parse(url))
+                     and link.has_key][:mega.MAX_PER_MESSAGE])
+        wanted = [url for url in urls if url in albums or url in megas]
+        if not wanted:
             return {}
         session = self.session()
         found = await asyncio.gather(*(
             bunkr.read_album(session, url, allowed_ext, limit)
-            for url in albums))
-        return dict(zip(albums, found))
+            if url in albums else
+            mega.read(session, url, allowed_ext, limit)
+            for url in wanted))
+        return dict(zip(wanted, found))
+
+    async def key_opens(self, url):
+        """Whether the key in a MEGA link opens it (mega.opens): True,
+        False, or None when MEGA couldn't say."""
+        return await mega.opens(self.session(), url)
 
 
-async def fetch(session, url, dst, label, max_bytes=None):
+async def fetch(session, url, dst, label, max_bytes=None, debrid=None):
     """Stream `url` to `dst`, refusing anything over `max_bytes` (None
     means no cap). `dst` is reopened each call, so a retry cleanly
     overwrites a partial first attempt.
 
     A Bunkr or Filester link is swapped for a freshly tokened link to its
-    file first.
+    file first. A MEGA file comes through `debrid` (a
+    realdebrid.RealDebrid) when there is one and it can, else from MEGA
+    (see _fetch_mega).
 
     Raises Blocked for a URL that is not on the public internet, TooLarge
     for an oversized file, NotAFile for a web page where the file should
-    be, and aiohttp's own errors (ClientResponseError for an error status)
-    for everything else.
+    be, TryLater for a host that refuses for now, and aiohttp's own errors
+    (ClientResponseError for an error status) for everything else.
     """
+    if mega.is_link(url):
+        await _fetch_mega(session, url, dst, label, max_bytes, debrid)
+        return
     host = _token_host(url)
     if host:
         try:
@@ -151,8 +189,54 @@ async def fetch(session, url, dst, label, max_bytes=None):
         await _stream(resp, dst, label, max_bytes)
 
 
-async def _stream(resp, dst, label, max_bytes):
-    """Write one response to disk. Progress lands in the log every few
+async def _fetch_mega(session, url, dst, label, max_bytes, debrid):
+    """A MEGA file onto disk: through Real-Debrid's link when it hands
+    one out, else MEGA's encrypted file, decrypted and checked on the way
+    (mega.Decryptor). A Real-Debrid link that fails — an error status, or
+    WARP dropping mid-transfer — falls back to MEGA too, so Real-Debrid can
+    only ever add a way in. `dst` is rewritten from the start."""
+    try:
+        source = await mega.fetch_source(session, url, debrid)
+        if source.decryptor is None:
+            try:
+                await _fetch_source(session, source, dst, label, max_bytes)
+                return
+            except aiohttp.ClientResponseError as e:
+                logging.info("download: %s — Real-Debrid's link answered "
+                             "HTTP %s; downloading from MEGA instead", label,
+                             e.status)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                logging.info("download: %s — Real-Debrid's link failed "
+                             "through WARP (%s); downloading from MEGA "
+                             "instead", label, type(e).__name__)
+            source = await mega.fetch_source(session, url)
+        await _fetch_source(session, source, dst, label, max_bytes)
+    except mega.Unreadable as e:
+        raise NotAFile(str(e)) from e
+    except (mega.Busy, mega.Corrupt) as e:
+        raise TryLater(str(e)) from e
+
+
+async def _fetch_source(session, source, dst, label, max_bytes):
+    """Stream one mega.Source to disk, every hop through its proxy when
+    it names one (Real-Debrid's link: WARP only)."""
+    if max_bytes and source.size and source.size > max_bytes:
+        raise TooLarge(source.size)   # known up front: nothing transferred
+    through = {'proxy': source.proxy} if source.proxy else {}
+    async with sniff.follow_public(session, 'GET', source.url,
+                                   **through) as (_, resp):
+        if resp.status == 509 and source.decryptor is not None:
+            # MEGA's answer once this address has used up its free
+            # transfer quota for the next few hours.
+            raise mega.Busy("MEGA's free transfer quota for this server is "
+                            "used up for now")
+        await _stream(resp, dst, label, max_bytes, source.decryptor)
+    logging.info("download: %s — from %s", label, source.via)
+
+
+async def _stream(resp, dst, label, max_bytes, decryptor=None):
+    """Write one response to disk, through `decryptor` (a
+    mega.Decryptor) when there is one. Progress lands in the log every few
     seconds so a big download never looks like a hang; quick ones stay
     silent."""
     resp.raise_for_status()
@@ -175,7 +259,7 @@ async def _stream(resp, dst, label, max_bytes):
                 # No Content-Length, or a lying one. Stop here rather than
                 # filling the disk; the caller deletes the partial file.
                 raise TooLarge()
-            fh.write(chunk)
+            fh.write(decryptor.update(chunk) if decryptor else chunk)
             now = time.monotonic()
             if now >= next_log:
                 next_log = now + PROGRESS_INTERVAL
@@ -183,5 +267,7 @@ async def _stream(resp, dst, label, max_bytes):
                     "download: %s — %s", label,
                     parsing.format_progress(done, total,
                                             done / (now - started)))
+    if decryptor is not None:
+        decryptor.finish()           # mega.Corrupt unless it checks out
     if time.monotonic() - started >= PROGRESS_INTERVAL:
         logging.info("download: %s — complete (%.1f MB)", label, done / 1e6)

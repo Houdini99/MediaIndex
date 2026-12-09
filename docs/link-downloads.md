@@ -11,6 +11,8 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
 - [Video sites (yt-dlp)](#video-sites-yt-dlp)
 - [Bunkr](#bunkr)
 - [Filester](#filester)
+- [MEGA](#mega)
+  - [Real-Debrid through Cloudflare WARP](#real-debrid-through-cloudflare-warp)
 - [Site logins](#site-logins)
 - [YouTube PO tokens](#youtube-po-tokens)
 - [Limits](#limits)
@@ -24,7 +26,8 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
    web page instead of the file, it is refused rather than indexed as a
    broken file. [Bunkr](#bunkr) links are the exception: they are pages,
    and the bots fetch the file behind them. A Bunkr album link becomes one
-   download per file.
+   download per file. [MEGA](#mega) file and folder links are read through
+   MEGA's own API, and a folder becomes one download per file.
 2. **A link a yt-dlp extractor claims** (YouTube, TikTok, Reddit, X and the
    other sites yt-dlp supports) is downloaded with yt-dlp.
 3. **Any other link** is asked what it serves, with one `HEAD` request, the
@@ -35,15 +38,39 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
    A Bunkr link that names no file, and a [Filester](#filester) link,
    are asked through the site's own API instead.
    At most 4 links per message are asked, each with a 15-second timeout.
-4. **What is left**:
-   - The **Discord bot** checks the page for a video with yt-dlp's generic
-     extractor, fetching metadata only, and downloads it if it finds exactly
-     one. A page with several videos is refused rather than guessed at. At
-     most `DISCORD_YTDLP_MAX_PROBES` links per message are checked.
-   - The **Telegram bot** refuses the link.
+4. **What is left** is checked for a video with yt-dlp's generic
+   extractor, fetching metadata only: a page with its own video player
+   (an HTML5 `<video>` tag, an HLS stream) is downloaded if it holds
+   exactly one video, and tagged with the site's address
+   (`example.com`). A page with several videos is refused rather than
+   guessed at. At most `DISCORD_YTDLP_MAX_PROBES` or
+   `TELEGRAM_YTDLP_MAX_PROBES` links per message are checked. The
+   Telegram bot checks when the link arrives, so it can say straight
+   away that nothing is there; the download still waits for tags.
 
 Article pages and other links without media end up refused, with a 🚫
 in Discord or a reply in Telegram.
+
+## Links sent again
+
+The index remembers which link each file came from, for links that name
+one fixed file: a MEGA file (alone or in a folder), a Bunkr file page,
+and a Filester file. Paste the same MEGA folder a week later and the bots
+download only the files that are new. The rest are skipped before a byte
+is downloaded:
+
+- On Discord, a folder's or album's status message says how many it
+  skipped ("♻️ 480 already in the index from an earlier time — not
+  downloaded again"). A single link says which item it is.
+- On Telegram, the bot says so in one reply and asks for tags only for
+  the new files.
+
+The index stores a hash of the bot's id for the link (`mega:<folder>/<file>`,
+`bunkr:<slug>`), never the link itself or its MEGA key. A file sent again
+and rejected as a duplicate also records its link, so files indexed before
+this feature are skipped from their next time on. Deleting an item forgets
+its links. Video-site pages and plain media links are fetched every time,
+as before: the content behind them can change.
 
 ## Video sites (yt-dlp)
 
@@ -63,7 +90,8 @@ in Discord or a reply in Telegram.
 - When yt-dlp reports a link as having nothing to download (*no video in
   this post*, *video unavailable*, a private video), the link is answered
   with 🚫 and not retried. Real failures are logged with their details,
-  and in Discord [retried](discord-bot.md#retries).
+  and retried ([Discord](discord-bot.md#retries),
+  [Telegram](telegram-bot.md#retries-and-stop)).
 
 The bot images install the newest yt-dlp when they are built; run
 `./build.sh` again to update it.
@@ -134,6 +162,103 @@ like any other page link, and the container log has a `filester:` line
 with Filester's reason. If the file goes away while a link waits for its
 tags or a retry, the 🚫 or reply gives that reason ("File not found").
 
+## MEGA
+
+yt-dlp has no MEGA support, so the bots handle MEGA links themselves
+(`bots_common/mega.py`). MEGA encrypts everything, file names included,
+with the key after the `#` in the link:
+
+| Link | What it is |
+|---|---|
+| `https://mega.nz/file/<id>#<key>` | one file |
+| `https://mega.nz/folder/<id>#<key>` | a folder, with all its sub-folders |
+| `https://mega.nz/folder/<id>#<key>/folder/<sub>` | one sub-folder of it |
+| `https://mega.nz/folder/<id>#<key>/file/<file>` | one file in it |
+
+The older `https://mega.nz/#!<id>!<key>` and `#F!<id>!<key>` forms and
+`mega.co.nz` work too.
+
+**A link without its key** can't even be named, so the bot asks for the
+key. Send the key (the part after `#`) as your next message, or reply
+with it to the bot's question when more than one link waits for a key.
+A wrong key is said to be wrong, and the link keeps waiting. The link is
+then handled as if it had been sent whole, with the tags of its own
+message. The Discord bot waits 15 minutes for a key and marks the waiting
+message with 🔑; the Telegram bot keeps the link like an untagged item
+(`TELEGRAM_PENDING_TTL`), and `/pending` and `/cancel` include it.
+
+**A folder** is read with one request, which lists every file in it and
+in its sub-folders at any depth. The images and videos in it are taken
+in order: a folder's own files first, then each sub-folder, each by name.
+As with a [Bunkr album](#albums), at most `*_ALBUM_MAX_FILES` (20) are
+taken per link, files the index doesn't take are skipped, the bot says
+what it left out, and in Discord the folder gets one status message.
+Raise `*_ALBUM_MAX_FILES` to take bigger folders whole. Each file is
+downloaded on its own, so MEGA's *Download as ZIP* isn't needed.
+
+**Downloads** go through Real-Debrid when `REAL_DEBRID_API_KEY` is set,
+always over [Cloudflare WARP](#real-debrid-through-cloudflare-warp):
+Real-Debrid fetches the file with its premium access and serves it
+already decrypted, so MEGA's free download quota doesn't apply. When the
+key isn't set, or Real-Debrid can't deliver the file, it comes straight
+from MEGA instead: the bot decrypts it while it downloads and checks it
+against the checksum in its key. A file that doesn't match is not kept.
+
+- When Real-Debrid refuses the account (a wrong token, a locked account,
+  no traffic left), the bots stop asking it for 15 minutes and download
+  straight from MEGA meanwhile. The container log has a `real-debrid:`
+  line with the reason. The Discord bot's startup line says which account
+  it uses.
+- Should Real-Debrid ever refuse WARP's address ("ip_not_allowed"), the
+  bots ask again with the account's *remote traffic*, which works when it
+  has some.
+- Straight from MEGA, one address can only download a few GB in a few
+  hours. Past that, MEGA refuses, and the bot answers ⏳ with "MEGA's free
+  transfer quota for this server is used up for now". Both bots try it
+  again later on their own.
+
+Each file counts against the direct-link limit (`*_LINK_MAX_MB`), checked
+against the size MEGA or Real-Debrid names before anything is
+transferred. Every request is checked like any other download. The log
+names a MEGA link by its id only, without its key. Password-protected
+links (`#P!…`) are not handled.
+
+### Real-Debrid through Cloudflare WARP
+
+Real-Debrid refuses requests from server addresses like a VPS's
+("ip_not_allowed") and accepts Cloudflare WARP's. So the bots never talk
+to Real-Debrid from the server's own address: every request to it — the
+API, and the download link it hands out, every redirect included — goes
+through the stack's `warp` service, an HTTP proxy whose only way out is
+a WARP tunnel (`REAL_DEBRID_PROXY`, `http://warp:8080`).
+
+- **No fallback to the server's address.** Real-Debrid exists in a bot
+  only with a proxy set; without one it stays off, even with a token. The
+  proxy has no direct path: when the tunnel is down, a request through it
+  fails. A failed request is never retried without the proxy.
+- **Checked before use.** Before a bot first asks Real-Debrid, and again
+  every 5 minutes, it asks Cloudflare's trace page through the proxy
+  whether the request arrived through WARP (`warp=on`). When it didn't,
+  or the proxy doesn't answer, Real-Debrid is left alone for 5 minutes
+  and MEGA files come straight from MEGA. A download that WARP drops
+  halfway is started again straight from MEGA. The log says why in a
+  `real-debrid:` line.
+- **The rest of the server is untouched.** `warp` runs the WireGuard
+  tunnel in user space ([wireproxy](https://github.com/windtf/wireproxy)):
+  no network interface, no route, no capability, no firewall rule. Only
+  what is sent to its proxy goes through Cloudflare; the bots' other
+  downloads and everything else on the server leave as before. Its
+  network holds only it and the two bots, and its port is never
+  published.
+- **One WARP device.** On its first start, `warp` registers a free WARP
+  device with Cloudflare ([wgcf](https://github.com/ViRb3/wgcf)) and keeps
+  it in the `warp_data` volume. Delete the volume to register a new one.
+- **Health.** `docker ps` shows `warp` as healthy while its tunnel
+  answers pings through Cloudflare.
+
+MEGA itself is never asked through WARP: the folder listings, and files
+that come straight from MEGA, use the server's own address as before.
+
 ## Site logins
 
 YouTube, Instagram, X, Facebook and Reddit hide much of their content
@@ -155,8 +280,8 @@ signed in to the site. How the bots use it:
 - If a YouTube link fails with the stored login for a login or format
   reason, it is tried once more without the login, through the PO-token
   path below.
-- If the index can't be reached, the link is reported as failed and, in
-  Discord, retried. It is never downloaded without the login instead.
+- If the index can't be reached, the link is reported as failed and
+  retried. It is never downloaded without the login instead.
 - A failure caused by the login says so, and names the admin page to fix
   it.
 
@@ -187,7 +312,7 @@ startup line says whether PO tokens are on.
 | Limit | Discord | Telegram |
 |---|---|---|
 | Direct file links | `DISCORD_LINK_MAX_MB` (512 MB) | `TELEGRAM_LINK_MAX_MB` (512 MB) |
-| Files per Bunkr album | `DISCORD_ALBUM_MAX_FILES` (20) | `TELEGRAM_ALBUM_MAX_FILES` (20) |
+| Files per Bunkr album or MEGA folder | `DISCORD_ALBUM_MAX_FILES` (20) | `TELEGRAM_ALBUM_MAX_FILES` (20) |
 | yt-dlp downloads | `DISCORD_YTDLP_MAX_MB` (512 MB) | `TELEGRAM_YTDLP_MAX_MB` (512 MB) |
 | No progress for | `DISCORD_YTDLP_STALL_TIMEOUT` (120 s) | `TELEGRAM_YTDLP_STALL_TIMEOUT` (120 s) |
 | Not downloading yet after | `DISCORD_YTDLP_MAX_DURATION` (1800 s) | `TELEGRAM_YTDLP_MAX_DURATION` (1800 s) |

@@ -47,6 +47,7 @@ import urllib.parse
 import aiohttp
 
 from . import sniff
+from .albums import Album
 from .parsing import file_ext
 
 #: Bunkr changes domain often (bunkr.cr, .si, .la, .ru, bunkrr.su, …);
@@ -119,6 +120,21 @@ def is_album_link(url):
     """True for a link to a Bunkr album."""
     path = _bunkr_path(url)
     return bool(path and _ALBUM_RE.match(path))
+
+
+def source_id(url):
+    """The index's source id for a Bunkr file link, else None: its slug,
+    or its Download page's number. Bunkr moves between domains, so the
+    host is left out."""
+    path = _bunkr_path(url)
+    if not path:
+        return None
+    m = _DL_PAGE_RE.match(path)
+    if m:
+        return f"bunkr:file/{m.group('id')}"
+    if _PAGE_RE.match(path):
+        return f"bunkr:{path.strip('/').split('/', 1)[1]}"
+    return None
 
 
 def page_refs(html, page_url):
@@ -291,46 +307,6 @@ def album_title(html):
         return ''
     title = ' '.join(htmllib.unescape(m.group('title')).split())
     return re.sub(r'\s*\|\s*Bunkr\s*$', '', title, flags=re.I)
-
-
-class Album:
-    """What one album link holds for the index.
-
-    `files` is (file link, filename) for the images and videos the index
-    takes, in album order and at most the caller's limit; `over_limit` is
-    how many more there were, and `unsupported` how many files were of a
-    type the index doesn't take. When the album couldn't be read, or holds
-    nothing the index takes, `files` is empty and `reason` says why.
-    """
-    __slots__ = ('url', 'title', 'files', 'total', 'unsupported',
-                 'over_limit', 'reason')
-
-    def __init__(self, url, title='', files=(), total=0, unsupported=0,
-                 over_limit=0, reason=None):
-        self.url = url
-        self.title = title
-        self.files = list(files)
-        self.total = total
-        self.unsupported = unsupported
-        self.over_limit = over_limit
-        self.reason = reason
-
-    def note(self):
-        """One line for the sender: why nothing comes of the album, or
-        what was left out of it. None when every file is taken."""
-        if self.reason:
-            return self.reason
-        name = f'“{self.title}”' if self.title else 'the album'
-        left = []
-        if self.over_limit:
-            media = len(self.files) + self.over_limit
-            left.append(f"taking the first {len(self.files)} of the {media} "
-                        f"images and videos in {name} (the album limit)")
-        if self.unsupported:
-            what = 'file' if self.unsupported == 1 else 'files'
-            left.append(f"skipping {self.unsupported} {what} in {name} that "
-                        f"the index doesn't take")
-        return '; '.join(left) or None
 
 
 async def read_album(session, url, allowed_ext, limit):

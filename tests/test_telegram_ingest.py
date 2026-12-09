@@ -122,6 +122,9 @@ class FakeIndex:
         self.cooldown = 0.0           # seconds the client still refuses
         self.upload_raises = None
         self.uploads = []
+        self.known = {}               # source id -> duplicate description
+        self.known_error = None
+        self.asked = []               # each known_sources call's ids
         self.lookups = []
         self.login = None
         self.login_raises = None
@@ -147,12 +150,20 @@ class FakeIndex:
             raise self.raises
         return self.owner
 
+    async def known_sources(self, sources):
+        sources = sorted(sources)
+        self.asked.append(sources)
+        if self.known_error is not None:
+            raise self.known_error
+        return {s: self.known[s] for s in sources if s in self.known}
+
     async def upload(self, path, filename, tags, uploaded_for=None,
-                     private=False):
+                     private=False, source=None):
         if self.upload_raises is not None:
             raise self.upload_raises
         self.uploads.append({'filename': filename, 'tags': tags,
-                             'uploaded_for': uploaded_for, 'private': private})
+                             'uploaded_for': uploaded_for, 'private': private,
+                             'source': source})
         return _Result(self.status)
 
 

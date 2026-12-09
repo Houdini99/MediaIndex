@@ -130,7 +130,15 @@ def _build_telegram():
     filters_mod = types.ModuleType('telegram.ext.filters')
 
     mod.Update = type('Update', (), {'ALL_TYPES': ['message']})
+
+    class ReplyParameters:
+        def __init__(self, message_id, **kw):
+            self.message_id = message_id
+            self.kwargs = kw
+
+    mod.ReplyParameters = ReplyParameters
     error.TelegramError = type('TelegramError', (Exception,), {})
+    error.NetworkError = type('NetworkError', (error.TelegramError,), {})
 
     class _Filter:
         """Stands in for a filter expression; composes into itself."""
@@ -187,12 +195,23 @@ def _build_telegram():
         def post_shutdown(self, value):
             return self._record('post_shutdown', value)
 
+        def post_init(self, value):
+            return self._record('post_init', value)
+
+        def concurrent_updates(self, value):
+            return self._record('concurrent_updates', value)
+
         def build(self):
             app = _Application()
             app.builder_calls = self.calls
             return app
 
+    class BaseUpdateProcessor:
+        def __init__(self, max_concurrent_updates):
+            self.max_concurrent_updates = max_concurrent_updates
+
     ext.ApplicationBuilder = _Builder
+    ext.BaseUpdateProcessor = BaseUpdateProcessor
     ext.CommandHandler = _Recorder
     ext.MessageHandler = _Recorder
     ext.filters = filters_mod
@@ -214,6 +233,9 @@ for _var, _value in (('DISCORD_BOT_TOKEN', 'test-token'),
                      ('DISCORD_NOTIFY_CHANNEL_ID', '1'),
                      ('DISCORD_INGEST_CHANNEL_ID', '2'),
                      ('TELEGRAM_BOT_TOKEN', 'test-telegram-token'),
+                     # Off unless a test hands the bot a queue: the real
+                     # one would dial Redis.
+                     ('TELEGRAM_INGEST_RETRY', 'false'),
                      ('INDEX_BOT_APP_PASSWORD', 'test-app-password')):
     os.environ.setdefault(_var, _value)
 
@@ -257,7 +279,7 @@ def _pg_reset_tables():
         conn.cursor().execute(
             'TRUNCATE users.failed_logins, users.site_logins, media.staging, '
             'media.media_hash, media.media_hash_meta, media.dupe_dismissed, '
-            'media.dupe_quarantine, media.dupe_job, media.media, '
+            'media.dupe_quarantine, media.dupe_job, media.media_source, media.media, '
             'users.users RESTART IDENTITY CASCADE'
         )
         conn.commit()

@@ -19,6 +19,12 @@ forgotten rather than accumulating forever.
 
 State also survives a bot restart this way, which matters — a redeploy in
 the seconds between a photo and its tags would otherwise silently drop it.
+
+MEGA links that came without their key wait in a second hash per user,
+`telegram:keyless:<telegram_user_id>` (`bucket=config.KEYLESS_KEY` on
+the same methods), with the same TTL and cap. They are kept apart because
+they are not waiting for tags: a tag list must not drain them, and a key
+must not be mistaken for a tag.
 """
 import json
 import logging
@@ -44,10 +50,10 @@ class PendingStore:
         await self._redis.aclose()
 
     @staticmethod
-    def _key(user_id):
-        return f"{config.PENDING_KEY}:{user_id}"
+    def _key(user_id, bucket=None):
+        return f"{bucket or config.PENDING_KEY}:{user_id}"
 
-    async def add(self, user_id, key, entry):
+    async def add(self, user_id, key, entry, bucket=None):
         """Park one untagged item under `key`. Returns the number waiting.
 
         `key` is normally the id of the message the item arrived on, which
@@ -63,7 +69,7 @@ class PendingStore:
         while keeping something from yesterday would be the more
         surprising of the two failures.
         """
-        hash_key = self._key(user_id)
+        hash_key = self._key(user_id, bucket)
         entry = dict(entry, ts=time.time(), key=str(key))
         pipe = self._redis.pipeline()
         pipe.hset(hash_key, str(key), json.dumps(entry))
@@ -93,23 +99,23 @@ class PendingStore:
         except (TypeError, ValueError):
             return None
 
-    async def count(self, user_id):
-        return await self._redis.hlen(self._key(user_id))
+    async def count(self, user_id, bucket=None):
+        return await self._redis.hlen(self._key(user_id, bucket))
 
-    async def list(self, user_id):
+    async def list(self, user_id, bucket=None):
         """Every waiting entry for a user, oldest first."""
-        raw = await self._redis.hgetall(self._key(user_id))
+        raw = await self._redis.hgetall(self._key(user_id, bucket))
         entries = [e for e in (self._load(v) for v in raw.values()) if e]
         return sorted(entries, key=lambda e: e.get('ts', 0))
 
-    async def take(self, user_id, key):
+    async def take(self, user_id, key, bucket=None):
         """Remove and return one entry by its key (see `add`).
 
         The delete decides the winner: two tag messages racing on the same
         item both read it, but only the one whose HDEL reports a removal
         may ingest it, so a double-send cannot double-upload.
         """
-        hash_key, field = self._key(user_id), str(key)
+        hash_key, field = self._key(user_id, bucket), str(key)
         raw = await self._redis.hget(hash_key, field)
         if raw is None:
             return None
@@ -117,14 +123,14 @@ class PendingStore:
             return None
         return self._load(raw)
 
-    async def drain(self, user_id):
+    async def drain(self, user_id, bucket=None):
         """Remove and return every waiting entry for a user, oldest first.
 
         Atomic against a concurrent drain for the same reason `take` is:
         the whole hash is renamed out of the way in one step, so a second
         caller finds nothing rather than a half-emptied hash.
         """
-        key = self._key(user_id)
+        key = self._key(user_id, bucket)
         scratch = f"{key}:draining:{int(time.time() * 1000)}"
         try:
             await self._redis.rename(key, scratch)
@@ -135,9 +141,9 @@ class PendingStore:
         entries = [e for e in (self._load(v) for v in raw.values()) if e]
         return sorted(entries, key=lambda e: e.get('ts', 0))
 
-    async def clear(self, user_id):
+    async def clear(self, user_id, bucket=None):
         """Drop everything waiting for a user; returns how many there were."""
-        entries = await self.drain(user_id)
+        entries = await self.drain(user_id, bucket)
         return len(entries)
 
     # ── Per-user flags (the /private toggle) ───────────────────────────

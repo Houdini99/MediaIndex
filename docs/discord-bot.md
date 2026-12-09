@@ -21,6 +21,7 @@ are listed in [Configuration](configuration.md#discord-bot-discord-bot).
 - [Private ingest by DM](#private-ingest-by-dm)
 - [Reactions and the bot-logs channel](#reactions-and-the-bot-logs-channel)
 - [Retries](#retries)
+- [Stopping an ingest](#stopping-an-ingest)
 - [How the bot talks to the index](#how-the-bot-talks-to-the-index)
 - [Checking it works](#checking-it-works)
 
@@ -112,7 +113,9 @@ The bot reads messages in the ingest channel from members holding
 - **attachments**, including in forwarded messages;
 - **links in the text** — see [Link downloads](link-downloads.md) for how
   a link becomes a file, including video sites through yt-dlp, Bunkr
-  files and albums, and Filester files;
+  files and albums, Filester files, and MEGA files and folders. A MEGA
+  link sent without its key gets a reply asking for the key (see
+  [MEGA](link-downloads.md#mega));
 - **media behind embeds**, such as GIFs from Discord's GIF picker and
   image links Discord previews. Discord adds a link's preview a moment
   after the message, so when a page link has none yet, the bot waits up
@@ -172,6 +175,8 @@ The bot reacts to each message it handles:
 | ⬇️ | a video download is running |
 | 🔁 | queued for a retry |
 | 🏷️ | this message's tags were applied to waiting forwards |
+| 🔑 | a MEGA link in this message waits for its key; on the key message, the key was taken |
+| 🛑 | stopped by its sender; see [Stopping an ingest](#stopping-an-ingest) |
 
 With `DISCORD_LOG_CHANNEL_ID` set, the bot also posts a line for each
 result in that channel, linking back to the message: what was added, with
@@ -181,7 +186,8 @@ with its owner and tags, unless that item is someone's private media, in
 which case it only says so. The channel also gets a status line when the
 bot starts.
 
-A [Bunkr album](link-downloads.md#albums) gets one message instead of a
+A [Bunkr album](link-downloads.md#albums) or a
+[MEGA folder](link-downloads.md#mega) gets one message instead of a
 line per file. Its top says who the files were indexed for and under
 which tags, and what was left out of the album; below that is one line
 per file (✅, ♻️, 🚫 or ❌), added by editing the message as each file is
@@ -203,11 +209,41 @@ Answers that won't change are not retried: an unsupported file type, a
 video that is too large, a page without a video, a site that blocks the
 server, or a link that no longer exists.
 
-A retry handles the whole message again. Anything that already made it in
-comes back as ♻️ duplicate, which costs nothing.
+A retry only tries what didn't make it. Files that already settled
+(indexed, a duplicate, or refused for a reason that won't change) are
+remembered with the queued message and aren't downloaded again. When one
+file of a 500-file MEGA folder fails, the retry downloads that one file,
+and the folder's status message says how many were already done. A
+network error says whether the download or the upload to the index
+failed.
 
 `DISCORD_INGEST_RETRY=false` turns retries off; the other
 `DISCORD_INGEST_RETRY_*` variables tune them.
+
+A link sent again a week later works the same way, through the index: the
+files of a MEGA folder, a Bunkr album or a single file link that the index
+already holds are skipped without being downloaded. See
+[Links sent again](link-downloads.md#links-sent-again).
+
+## Stopping an ingest
+
+React 🛑 to your message, or delete it, to stop what the bot is doing for
+it:
+
+- the downloads still running: a MEGA folder or Bunkr album stops at the
+  file it is on, and a video download stops within a few seconds;
+- its queued retry;
+- a forward still waiting for its tags;
+- MEGA links still waiting for their key.
+
+Files that are already in the index stay. The bot reacts 🛑 and posts what
+it stopped, and a folder's status message ends with where it stopped
+("🛑 Stopped at 12/500"). A deleted message gets a line in the bot-logs
+channel instead (none for a DM).
+
+In the ingest channel, only the message's sender can stop it with 🛑, or
+someone allowed to delete messages there. A 🛑 on a message the bot is
+done with changes nothing.
 
 ## How the bot talks to the index
 

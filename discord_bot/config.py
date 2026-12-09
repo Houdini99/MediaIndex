@@ -93,9 +93,15 @@ EMBED_UNFURL_WAIT = 10.0
 # transfer. Attachments on Discord's own CDN are bounded by Discord's
 # upload limit instead.
 LINK_MAX_BYTES = int(env.num('DISCORD_LINK_MAX_MB', 512) * 1e6)
-# Files taken from one Bunkr album link, in album order (images and videos
-# only; each still counts against DISCORD_LINK_MAX_MB). 0 turns albums off.
+# Files taken from one Bunkr album or MEGA folder link, in order (images
+# and videos only; each still counts against DISCORD_LINK_MAX_MB). 0 turns
+# albums and folders off.
 ALBUM_MAX_FILES = max(0, env.num('DISCORD_ALBUM_MAX_FILES', 20, int))
+# MEGA files come through this Real-Debrid account when it is set, else
+# straight from MEGA (see bots_common/env.realdebrid_token) — and only ever
+# through the Cloudflare WARP proxy below; without one, Real-Debrid is off.
+REAL_DEBRID_API_KEY = env.realdebrid_token()
+REAL_DEBRID_PROXY = env.realdebrid_proxy()
 # Backoff after a rejected app password: 10 failures within 15-minute
 # windows get the container's IP banned for 24h, so never retry hot. The
 # index client keeps this clock (bots_common/index_client.py), so

@@ -138,6 +138,9 @@ by git.
   a `BOT` build argument. Use `./build.sh discord` or `./build.sh telegram`;
   by hand that is
   `docker build --build-arg BOT=discord -f bots_common/Dockerfile -t index-discord-bot .`.
+- The bots' WARP proxy for Real-Debrid is its own small image,
+  `warp/Dockerfile` (`./build.sh warp`): wgcf and wireproxy, built from
+  source.
 - Code both bots need belongs in `bots_common/`. `tests/test_bots_common.py`
   fails if a bot grows its own copy of the resolver, the parsers, the
   settings readers or the index client.

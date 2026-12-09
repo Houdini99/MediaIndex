@@ -2,14 +2,18 @@
 
 Two halves:
 
-  1. **The scan.** Fingerprints every public media row (app.media.phash) and
-     stores the frame hashes. Slow the first time — every video is decoded —
-     so it runs on a daemon thread while its progress lives in the
+  1. **The scan.** Fingerprints every public media row (app.media.phash)
+     from its original file and stores the frame hashes. Only items without
+     a current fingerprint are scanned, so after the first run a scan takes
+     seconds. A few worker threads fingerprint in parallel — stills first,
+     because they take milliseconds, then videos — while a coordinator
+     thread writes the results in batches and publishes progress to the
      media.dupe_job table, where both gunicorn workers can read it.
 
   2. **The grouping.** Loads the fingerprint index, finds every pair of items
-     within the requested distance, and unions the surviving pairs into
-     groups. Cheap enough (sub-second at this library's size) to run per
+     within the requested distance, and builds groups around the copy worth
+     keeping: every other member of a group matches *that* copy directly.
+     Cheap enough (well under a second at this library's size) to run per
      request behind a short-lived cache.
 
 Private media is out of scope by construction: nothing here ever selects a
@@ -24,26 +28,27 @@ before the purge is reversible.
 import json
 import logging
 import os
+import queue
 import threading
 import time
+from collections import Counter, deque
 from datetime import timedelta
 
 import numpy as np
 
 from ..config import Config
+from ..db_utils import db_now
 from ..media import dupes_db
 from ..media.ffmpeg import Cancelled
 from ..media.db import (
     delete_media,
     get_media_by_id,
     media_path,
-    thumb_path,
     update_media_tags,
 )
 from ..media.phash import (
     ALGO_VER,
     DEFAULT_VIDEO_FRAMES,
-    HASH_BITS,
     hash_image_file,
     hash_video_frames,
     seq_distance,
@@ -56,29 +61,63 @@ from ..request_parsing import form_flag
 DUPE_TAG = 'dupe'
 DUPE_OF_PREFIX = 'dupe-of:'
 
-# A running job whose worker stopped heartbeating for this long is assumed
-# dead (its process was killed) and its slot is released.
-STALE_JOB_AGE = timedelta(minutes=5)
+# Parallel fingerprinting. Each video worker drives its own ffmpeg process,
+# so a few workers cut a video pass roughly by their number; past four the
+# gain is small and the box has other work to do.
+SCAN_WORKERS = max(1, min(4, (os.cpu_count() or 2) - 1))
+
+# The coordinator writes results and a heartbeat this often (seconds).
+_BEAT = 1.0
+
+# A running job whose coordinator stopped heartbeating for this long is
+# assumed dead (its process was killed) and its slot is released. The
+# heartbeat does not depend on how long any one item takes, so this can be
+# short: a restarted server frees the slot within a minute and a half.
+STALE_JOB_AGE = timedelta(seconds=90)
+
+# How long a job may go without a heartbeat before an explicit cancel gives
+# up on the worker and closes the job out itself.
+UNRESPONSIVE_AFTER = timedelta(seconds=15)
+
+# The status payload flags a running job as stalled after this many seconds
+# without a heartbeat, so the page can say so instead of freezing.
+STALLED_AFTER = 10
+
+# An item still running this long past its own deadline is written off as
+# failed and the scan moves on without it (seconds).
+_STUCK_GRACE = 30
+
+# After a cancel, how long to wait for in-flight items before closing the
+# job out anyway. Videos stop within half a second; a still mid-decode
+# cannot be interrupted but takes milliseconds.
+_CANCEL_GRACE = 5.0
+
+# Seconds of wall time one worker spends per item before the first few
+# have finished and real rates exist — only the opening ETA uses these.
+_DEFAULT_ITEM_SECS = {'still': 0.03, 'video': 1.2}
 
 # Frame-pair search safety valves. A library of visually flat videos (black
 # intros, solid-colour screens) can produce a combinatorial explosion of
 # candidate pairs; past this many the search stops and the UI says so.
+# Featureless video frames are no longer hashed at all, so this is rare.
 MAX_CANDIDATE_PAIRS = 250_000
 # Bytes per pairwise block — sizes the chunking of the distance matrix.
 _BLOCK_BYTES = 32 * 1024 * 1024
 
-# How long a job may go without a heartbeat before an explicit cancel gives
-# up on the worker and closes the job out itself.
-UNRESPONSIVE_AFTER = timedelta(seconds=30)
-
 _log = logging.getLogger(__name__)
 
-SOURCES = ('thumb', 'file')
 ALGOS = ('phash', 'dhash', 'ahash', 'strict')
 TYPES = ('image', 'gif', 'video')
-VIDEO_FRAME_CHOICES = (3, 5, 9)
 MAX_THRESHOLD = 16
 DEFAULT_THRESHOLD = 8
+
+# The sensitivity choices the page offers, as (label, max distance in bits).
+PRESETS = (
+    ('Exact copies', 2),
+    ('Strict', 5),
+    ('Balanced', DEFAULT_THRESHOLD),
+    ('Loose', 12),
+)
 
 _GROUP_CACHE_TTL = 120
 _group_cache = {}
@@ -87,11 +126,12 @@ _group_cache_lock = threading.Lock()
 
 # ── Parameters ─────────────────────────────────────────────────────────────
 def normalize_params(raw):
-    """Coerce untrusted form/query input into a valid parameter set.
+    """Coerce untrusted query input into a valid set of match settings.
 
     Every value is clamped to a known-good choice rather than rejected, so a
-    hand-edited request can never put the scanner or the matcher into an
-    undefined state.
+    hand-edited request can never put the matcher into an undefined state.
+    These only decide how the existing fingerprints are grouped and shown;
+    changing them never needs a scan.
     """
     def _one_of(value, choices, default):
         value = (value or '').strip().lower()
@@ -105,212 +145,336 @@ def normalize_params(raw):
 
     types = [t for t in (raw.get('types') or '').split(',') if t in TYPES]
     threshold = _int('threshold', DEFAULT_THRESHOLD)
-    frames = _int('video_frames', DEFAULT_VIDEO_FRAMES)
     min_group = _int('min_group', 2)
     return {
-        'source': _one_of(raw.get('source'), SOURCES, 'thumb'),
         'algo': _one_of(raw.get('algo'), ALGOS, 'phash'),
         'threshold': max(0, min(MAX_THRESHOLD, threshold)),
         'types': types or list(TYPES),
-        'video_frames': frames if frames in VIDEO_FRAME_CHOICES else DEFAULT_VIDEO_FRAMES,
         'min_group': max(2, min(50, min_group)),
-        'rehash': form_flag(raw.get('rehash')),
         'cross_uploader_only': form_flag(raw.get('cross_uploader_only')),
         'sort': _one_of(raw.get('sort'),
                         ('similarity', 'wasted', 'size', 'newest'), 'similarity'),
     }
 
 
+def scan_options(raw):
+    """What a scan should cover, from untrusted form or JSON input.
+
+    By default only items without a current fingerprint. `rehash` redoes
+    every item (each keeps its old fingerprint until its new one is
+    written, so a cancelled rescan loses nothing); `retry_failed` also
+    retries the items recorded as unreadable.
+    """
+    return {
+        'rehash': form_flag(raw.get('rehash')),
+        'retry_failed': form_flag(raw.get('retry_failed')),
+    }
+
+
 # ── The scan ───────────────────────────────────────────────────────────────
-class ScanCancelled(Exception):
-    """Raised inside a long item when the admin cancels the scan."""
+def _kind(ftype):
+    return 'video' if ftype == 'video' else 'still'
 
 
-def _hash_video(path, count, timeout, keepalive=None):
-    """Fingerprint a video with a deadline and a cancel hook.
+def _fingerprint(row, keepalive=None):
+    """Fingerprint one media row from its original file.
 
-    The decode itself runs as ffmpeg subprocesses that are killed at the
-    deadline or on cancel (app.media.ffmpeg) — the thumbnail worker and the
-    staging scanner decode the same untrusted video with the same hazard.
-    This wrapper keeps the scan's own contract: a cancel surfaces as
-    `ScanCancelled` rather than the generic `Cancelled`.
+    Returns (frames, width, height, bytes). Stills are decoded at reduced
+    scale (app.media.phash); videos are sampled frame by frame through
+    ffmpeg subprocesses that die at the deadline or on cancel — the
+    thumbnail worker and the staging scanner decode the same untrusted
+    video with the same hazard.
     """
-    try:
-        return hash_video_frames(path, count, timeout=timeout,
-                                 keepalive=keepalive)
-    except Cancelled:
-        raise ScanCancelled() from None
-
-
-def _fingerprint(row, params, keepalive=None):
-    """Fingerprint one media row → (frames, width, height, ftype).
-
-    Videos are sampled frame by frame from the original file whichever
-    source is configured: their thumbnail is a single poster frame, which is
-    precisely what multi-frame matching exists to improve on. Stills follow
-    the configured source — the 150px thumbnail (fast, always present) or
-    the full-resolution original (slower, more precise on subtle crops).
-    """
-    filepath, thumb, ftype = row.filepath, row.thumb, row.ftype
-
-    if ftype == 'video':
-        path = media_path(filepath)
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"media file missing: {os.path.basename(path)}")
-        frames, width, height = _hash_video(
-            path, params['video_frames'], Config.DUPE_ITEM_TIMEOUT, keepalive)
-        return frames, width, height, ftype
-
-    if params['source'] == 'file':
-        path = media_path(filepath)
+    path = media_path(row.filepath)
+    if not os.path.isfile(path):
+        raise FileNotFoundError('media file missing')
+    if row.ftype == 'video':
+        frames, width, height = hash_video_frames(
+            path, DEFAULT_VIDEO_FRAMES, Config.DUPE_ITEM_TIMEOUT, keepalive)
     else:
-        if not thumb:
-            raise FileNotFoundError("no thumbnail on this row")
-        path = thumb_path(thumb)
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"missing on disk: {os.path.basename(path)}")
-    frames, width, height = hash_image_file(path)
-    if params['source'] != 'file':
-        # The hashes come from the 150px thumbnail, but the dimensions must
-        # describe the *original*: they drive the "most pixels" keeper rule
-        # and are shown as the item's resolution. Reading them is a header
-        # parse, not a decode.
-        width, height = _original_size(filepath) or (width, height)
-    return frames, width, height, ftype
-
-
-def _original_size(filepath):
-    """(width, height) of the stored media file, or None if unreadable."""
-    from PIL import Image
-    try:
-        with Image.open(media_path(filepath)) as img:
-            return img.size
-    except Exception:
-        return None
+        frames, width, height = hash_image_file(path)
+    return frames, width, height, os.path.getsize(path)
 
 
 def _file_bytes(filepath):
-    path = media_path(filepath)
     try:
-        return os.path.getsize(path)
+        return os.path.getsize(media_path(filepath))
     except OSError:
         return None
 
 
-def start_scan(params, user_id):
-    """Claim the single scan slot and start the worker thread.
+def plan_scan(options):
+    """(todo, up_to_date): the rows to fingerprint, stills first, and how
+    many public rows already have a current fingerprint and are left be."""
+    rows = dupes_db.fetch_public_media()
+    if options['rehash']:
+        todo = list(rows)
+    else:
+        ok, failed = dupes_db.fetch_index_state(ALGO_VER)
+        todo = [r for r in rows if r.id not in ok
+                and (options['retry_failed'] or r.id not in failed)]
+    # Stills take milliseconds: doing them first makes most of a library
+    # comparable within the first minute, while the videos carry on.
+    todo.sort(key=lambda r: (r.ftype == 'video', r.id))
+    return todo, len(rows) - len(todo)
 
-    Returns (job_id, message). job_id is None when a scan is already
-    running.
+
+def start_scan(options, user_id):
+    """Claim the single scan slot and start the scan in the background.
+
+    Returns {'started': bool, 'reason': None|'busy'|'nothing',
+    'job_id': int|None, 'message': str}.
     """
     dupes_db.reap_stale_jobs(STALE_JOB_AGE)
-    if params['rehash']:
-        dupes_db.clear_hash_index()
+    if dupes_db.fetch_running_job():
+        return {'started': False, 'reason': 'busy', 'job_id': None,
+                'message': 'A scan is already running.'}
+    todo, up_to_date = plan_scan(options)
+    if not todo:
+        return {'started': False, 'reason': 'nothing', 'job_id': None,
+                'message': 'Nothing to scan: every item is already fingerprinted.'}
 
-    candidates = [
-        row for row in dupes_db.fetch_public_media()
-        if row.ftype in params['types']
-    ]
-    job_id = dupes_db.claim_job(json.dumps(params), len(candidates), user_id)
+    scan = _Scan(todo, up_to_date)
+    job_id = dupes_db.claim_job(json.dumps(options), len(todo), user_id,
+                                up_to_date, json.dumps(scan.detail()))
     if job_id is None:
-        return None, 'A scan is already running.'
-
-    threading.Thread(
-        target=_scan_worker,
-        args=(job_id, params, candidates),
-        name='dupe-scan',
-        daemon=True,
-    ).start()
-    return job_id, f'Scan started over {len(candidates)} item(s).'
+        return {'started': False, 'reason': 'busy', 'job_id': None,
+                'message': 'A scan is already running.'}
+    scan.job_id = job_id
+    threading.Thread(target=scan.run, name='dupe-scan', daemon=True).start()
+    return {'started': True, 'reason': None, 'job_id': job_id,
+            'message': f'Scanning {len(todo)} item(s).'}
 
 
-def _scan_worker(job_id, params, candidates):
-    """Fingerprint every candidate, then close the job out.
+class _Scan:
+    """One scan: a coordinator (the thread that calls `run`) and
+    SCAN_WORKERS daemon worker threads.
+
+    Workers take rows off a shared queue, fingerprint them and hand the
+    outcome back on a result queue. Only the coordinator touches the
+    database: it writes results in batches and, once a second, the job's
+    counters, live detail and heartbeat — whatever a single item is doing,
+    so a slow video can neither freeze the progress bar nor get the job
+    reaped as dead. The workers are daemon threads, so a server shutdown
+    never waits for them.
 
     The job row MUST reach a terminal state on every exit path. When it
     doesn't, the single-runner slot stays occupied by a job whose worker no
     longer exists, the progress bar freezes, and Cancel has nothing left to
-    talk to — which is exactly what an earlier logging bug caused here. So
-    finalisation lives in `finally`, runs before anything that could raise,
-    and is itself guarded.
+    talk to. So finalisation lives in `finally` and is itself guarded.
     """
-    processed = hashed = skipped = failed = 0
-    state, error = 'done', None
-    last_beat = [0.0]
 
-    def keepalive(force=False):
-        """Heartbeat at most every 2 s; False means "stop, you're cancelled"."""
-        now = time.monotonic()
-        if not force and now - last_beat[0] < 2.0:
-            return True
-        last_beat[0] = now
-        return dupes_db.update_job_progress(
-            job_id, processed, hashed, skipped, failed)
+    def __init__(self, todo, up_to_date, workers=None):
+        self.job_id = None
+        self.queue = deque(todo)
+        self.up_to_date = up_to_date
+        self.workers = workers or SCAN_WORKERS
+        self.todo = Counter(_kind(r.ftype) for r in todo)
+        self.done = Counter()
+        self.first_start = {}           # kind -> monotonic start of its first item
+        self.running = {}               # media id -> (row, monotonic start)
+        self.abandoned = set()          # ids written off as stuck
+        self.results = queue.Queue()
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.taken = self.settled = 0
+        self.hashed = self.failed = 0
+        self.ok_batch, self.err_batch = [], []
+        self.started = time.monotonic()
+        self.state, self.error = 'done', None
 
-    try:
-        done = set() if params['rehash'] else dupes_db.fetch_hashed_ids(
-            params['source'], ALGO_VER)
-        for row in candidates:
-            mid, filepath = row[0], row[1]
-            processed += 1
-            if mid in done:
-                skipped += 1
-            else:
-                try:
-                    frames, width, height, ftype = _fingerprint(
-                        row, params, keepalive)
-                    dupes_db.store_hashes(
-                        mid, frames, params['source'], ALGO_VER, width, height,
-                        _file_bytes(filepath), ftype)
-                    hashed += 1
-                except ScanCancelled:
-                    state = 'cancelled'
-                    break
-                except Exception as exc:
-                    # One unreadable file must never end the run: record it
-                    # against the row so incremental scans skip it, and move on.
-                    _log.warning("dupes: fingerprint failed for media %s: %s",
-                                 mid, exc)
-                    dupes_db.store_hash_error(
-                        mid, params['source'], ALGO_VER, row.ftype,
-                        f"{type(exc).__name__}: {exc}")
-                    failed += 1
+    # ── worker side ────────────────────────────────────────────────────
+    def _take(self):
+        with self.lock:
+            if self.stop.is_set() or not self.queue:
+                return None
+            self.taken += 1
+            return self.queue.popleft()
 
-            if not keepalive(force=processed == len(candidates)):
-                state = 'cancelled'
-                break
-    except Exception as exc:
-        state, error = 'error', exc
-    finally:
+    def _keepalive(self):
+        return not self.stop.is_set()
+
+    def _work(self):
+        while True:
+            row = self._take()
+            if row is None:
+                return
+            now = time.monotonic()
+            self.first_start.setdefault(_kind(row.ftype), now)
+            self.running[row.id] = (row, now)
+            try:
+                outcome = (_fingerprint(row, self._keepalive), None)
+            except Exception as exc:
+                outcome = (None, exc)
+            finally:
+                self.running.pop(row.id, None)
+            self.results.put((row, *outcome))
+
+    # ── coordinator side ───────────────────────────────────────────────
+    def _collect(self, row, result, exc):
+        if row.id in self.abandoned:
+            return                      # already written off as failed
+        with self.lock:
+            self.settled += 1
+        if isinstance(exc, Cancelled):
+            return                      # cut short by the cancel: not done
+        if exc is not None:
+            # One unreadable file must never end the run: record it against
+            # the row so incremental scans skip it, and move on.
+            _log.warning("dupes: fingerprint failed for media %s: %s",
+                         row.id, exc)
+            # Decoder messages quote the file's full server path; the
+            # table on the page already shows the file name.
+            message = str(exc).replace(Config.UPLOAD_FOLDER.rstrip(os.sep) + os.sep, '')
+            self.err_batch.append((row.id, row.ftype,
+                                   f"{type(exc).__name__}: {message}"))
+            self.failed += 1
+        else:
+            frames, width, height, size = result
+            self.ok_batch.append((row.id, frames, width, height, size,
+                                  row.ftype))
+            self.hashed += 1
+        self.done[_kind(row.ftype)] += 1
+
+    def _drain(self, timeout):
         try:
-            dupes_db.update_job_progress(job_id, processed, hashed, skipped, failed)
-        except Exception:
+            self._collect(*self.results.get(timeout=timeout))
+            while True:
+                self._collect(*self.results.get_nowait())
+        except queue.Empty:
             pass
+
+    def _abandon_stuck(self, now):
+        limit = Config.DUPE_ITEM_TIMEOUT + _STUCK_GRACE
+        for mid, (row, since) in list(self.running.items()):
+            if now - since > limit and mid not in self.abandoned:
+                self.abandoned.add(mid)
+                self.running.pop(mid, None)
+                with self.lock:
+                    self.settled += 1
+                self.err_batch.append((mid, row.ftype,
+                                       'TimeoutError: the decoder stopped responding'))
+                self.failed += 1
+                self.done[_kind(row.ftype)] += 1
+
+    def _eta(self, now):
+        eta = 0.0
+        for kind in ('still', 'video'):
+            left = self.todo[kind] - self.done[kind]
+            if left <= 0:
+                continue
+            done = self.done[kind]
+            if done >= 3 and kind in self.first_start:
+                per_item = (now - self.first_start[kind]) / done
+            else:
+                per_item = _DEFAULT_ITEM_SECS[kind] / self.workers
+            eta += left * per_item
+        return round(eta)
+
+    def detail(self):
+        """The live JSON the progress panel shows."""
+        now = time.monotonic()
+        stills_left = self.todo['still'] - self.done['still']
+        current = sorted(self.running.values(), key=lambda rs: rs[1])
+        elapsed = now - self.started
+        processed = self.hashed + self.failed
+        return {
+            'phase': 'stills' if stills_left > 0 else 'videos',
+            'todo': dict(still=self.todo['still'], video=self.todo['video']),
+            'done': dict(still=self.done['still'], video=self.done['video']),
+            'current': [{'id': row.id, 'ftype': row.ftype,
+                         'secs': round(now - since)}
+                        for row, since in current],
+            'workers': self.workers,
+            'eta': self._eta(now),
+            'rate': round(processed / elapsed, 2) if elapsed > 0 else None,
+        }
+
+    def _flush(self):
+        ok, err = self.ok_batch, self.err_batch
+        self.ok_batch, self.err_batch = [], []
+        dupes_db.store_results(ok, err, ALGO_VER)
+
+    def _beat(self):
+        """Write results and progress; False once a cancel is requested."""
+        self._flush()
+        return dupes_db.update_job_progress(
+            self.job_id, self.hashed + self.failed, self.hashed,
+            self.up_to_date, self.failed, json.dumps(self.detail()))
+
+    def run(self):
+        stop_at = None
+        saved = False
         try:
-            dupes_db.finish_job(job_id, state, error)
-        except Exception:
-            _log.exception("dupes: could not finalise scan job %s", job_id)
-        if error is not None:
-            _log.error("dupes: scan job %s failed: %s", job_id, error,
-                       exc_info=error)
-        invalidate_groups()
+            for i in range(self.workers):
+                threading.Thread(target=self._work, name=f'dupe-scan-{i}',
+                                 daemon=True).start()
+            last_beat = time.monotonic()
+            while True:
+                self._drain(0.25)
+                now = time.monotonic()
+                self._abandon_stuck(now)
+                if now - last_beat >= _BEAT:
+                    last_beat = now
+                    if not self._beat():
+                        self.state = 'cancelled'
+                        self.stop.set()
+                with self.lock:
+                    idle = self.settled == self.taken and (
+                        not self.queue or self.stop.is_set())
+                if idle:
+                    break
+                if self.stop.is_set():
+                    stop_at = stop_at or now
+                    if now - stop_at > _CANCEL_GRACE:
+                        break
+            self._drain(0)
+            self.running.clear()
+            # The last batch is written here, inside the try: results that
+            # cannot be saved make the scan an error, not a "done".
+            self._beat()
+            saved = True
+        except Exception as exc:
+            self.state, self.error = 'error', exc
+        finally:
+            self.stop.set()
+            self.running.clear()
+            if not saved:
+                try:
+                    self._beat()
+                except Exception:
+                    _log.exception("dupes: could not save the last results "
+                                   "of scan job %s", self.job_id)
+            try:
+                dupes_db.finish_job(self.job_id, self.state, self.error)
+            except Exception:
+                _log.exception("dupes: could not finalise scan job %s",
+                               self.job_id)
+            if self.error is not None:
+                _log.error("dupes: scan job %s failed: %s", self.job_id,
+                           self.error, exc_info=self.error)
+            invalidate_groups()
 
 
 def cancel_scan():
-    """Ask the worker to stop — and stop it ourselves if it can't answer.
+    """Ask the scan to stop — and stop it ourselves if it can't answer.
 
-    Normally the worker notices `cancel_requested` at its next heartbeat and
-    exits cleanly. If it has already died, nothing would ever read the flag
-    and the job would sit 'running' until the stale-job reaper caught it
-    minutes later, with Cancel appearing to do nothing. So a cancel against
-    a worker that has gone quiet closes the job out directly.
+    Normally the coordinator notices `cancel_requested` at its next
+    heartbeat (within a second) and exits cleanly. If it has already died,
+    nothing would ever read the flag and the job would sit 'running' until
+    the stale-job reaper caught it, with Cancel appearing to do nothing. So
+    a cancel against a scan that has gone quiet closes the job out directly.
     """
     if not dupes_db.request_cancel():
         return False
     dupes_db.finish_unresponsive_job(
         UNRESPONSIVE_AFTER, 'cancelled',
-        'cancelled after the scan worker stopped responding')
+        'cancelled after the scan stopped responding')
     return True
+
+
+def _iso(value):
+    return value.isoformat() if value else None
 
 
 def scan_status():
@@ -320,27 +484,37 @@ def scan_status():
     coverage = dupes_db.coverage_stats(ALGO_VER)
     payload = {
         'running': False,
-        'coverage': {
-            **coverage,
-            'last_hashed_at': coverage['last_hashed_at'].isoformat()
-            if coverage['last_hashed_at'] else None,
-        },
+        'state': 'idle',
+        'coverage': {**coverage,
+                     'last_hashed_at': _iso(coverage['last_hashed_at'])},
     }
     if not job:
-        payload['state'] = 'idle'
         return payload
+
+    now = db_now()
+    running = job['state'] == 'running'
+    try:
+        detail = json.loads(job['detail']) if job['detail'] else {}
+    except ValueError:
+        detail = {}
+    beat_age = ((now - job['heartbeat']).total_seconds()
+                if job['heartbeat'] else None)
+    lag = max(0.0, beat_age or 0.0) if running else 0.0
 
     total = job['total'] or 0
     processed = job['processed'] or 0
     elapsed = None
     if job['started_at']:
-        end = job['finished_at'] or job['heartbeat'] or job['started_at']
+        end = now if running else (job['finished_at'] or job['heartbeat']
+                                   or job['started_at'])
         elapsed = max(0.0, (end - job['started_at']).total_seconds())
-    eta = None
-    if job['state'] == 'running' and elapsed and processed:
-        eta = max(0, round(elapsed / processed * (total - processed)))
+    eta = detail.get('eta')
+    if running and eta is not None:
+        eta = max(0, round(eta - lag))
+    current = [{**c, 'secs': round(c.get('secs', 0) + lag)}
+               for c in (detail.get('current') or [])] if running else []
     payload.update({
-        'running': job['state'] == 'running',
+        'running': running,
         'state': job['state'],
         'job_id': job['id'],
         'total': total,
@@ -348,14 +522,21 @@ def scan_status():
         'hashed': job['hashed'],
         'skipped': job['skipped'],
         'failed': job['failed'],
-        'percent': round(processed / total * 100, 1) if total else 0.0,
+        'percent': round(min(100.0, processed / total * 100), 1) if total else 100.0,
         'cancel_requested': bool(job['cancel_requested']),
+        'stalled': running and beat_age is not None and beat_age > STALLED_AFTER,
         'error': job['error'],
         'elapsed': round(elapsed) if elapsed is not None else None,
-        'eta': eta,
-        'params': json.loads(job['params']) if job['params'] else None,
-        'started_at': job['started_at'].isoformat() if job['started_at'] else None,
-        'finished_at': job['finished_at'].isoformat() if job['finished_at'] else None,
+        'eta': eta if running else None,
+        'phase': detail.get('phase') if running else None,
+        'todo': detail.get('todo'),
+        'done': detail.get('done'),
+        'current': current,
+        'workers': detail.get('workers'),
+        'rate': detail.get('rate'),
+        'options': json.loads(job['params']) if job['params'] else None,
+        'started_at': _iso(job['started_at']),
+        'finished_at': _iso(job['finished_at']),
     })
     return payload
 
@@ -452,6 +633,29 @@ def suggest_keeper(items):
     ))
 
 
+def keeper_groups(ids, neighbours, items):
+    """Split one connected cluster into groups built around a keeper.
+
+    Matching is not transitive: A can look like B and B like C while A and
+    C look nothing alike. Grouping whole clusters let such a chain grow
+    into one group whose "duplicates" were never compared with the copy
+    being kept — and resolving it would have quarantined them anyway. Here
+    each group is the best copy of what is left plus the items that match
+    *it* directly; the rest of the cluster is grouped again on its own.
+
+    Yields (member_ids, keeper_id).
+    """
+    remaining = set(ids)
+    while len(remaining) >= 2:
+        keeper = suggest_keeper([items[m] for m in remaining])['id']
+        members = {keeper} | (neighbours.get(keeper, set()) & remaining)
+        if len(members) < 2:
+            remaining.discard(keeper)
+            continue
+        yield sorted(members), keeper
+        remaining -= members
+
+
 def _index_fingerprint(coverage, dismissed, quarantined):
     last = coverage['last_hashed_at']
     return (coverage['hashed'], coverage['failed'],
@@ -495,6 +699,7 @@ def find_groups(params):
 def _compute_groups(params, dismissed, quarantined):
     from ..auth.db import fetch_all_users
 
+    threshold = params['threshold']
     frames, meta = dupes_db.fetch_index(ALGO_VER)
     media_rows = {r[0]: r for r in dupes_db.fetch_public_media()}
     usernames = {uid: name for uid, name, _admin in fetch_all_users()}
@@ -507,7 +712,7 @@ def _compute_groups(params, dismissed, quarantined):
             and (meta[mid][5] or 'image') in params['types']}
     frames = [f for f in frames if f[0] in keep]
 
-    pairs, truncated = _candidate_pairs(frames, params['algo'], params['threshold'])
+    pairs, truncated = _candidate_pairs(frames, params['algo'], threshold)
 
     by_media = {}
     for mid, ph, dh, ah in frames:
@@ -517,63 +722,44 @@ def _compute_groups(params, dismissed, quarantined):
     # tuple); 'strict' reports on pHash, having already required both.
     hash_idx = {'dhash': 1, 'ahash': 2}.get(params['algo'], 0)
 
+    # (a, b) -> (distance it matched at, matched only as a subset)
     scored = {}
+    neighbours = {}
+    uf = _UnionFind()
     for a, b in pairs:
         if (a, b) in dismissed:
             continue
         seq_a = [f[hash_idx] for f in by_media.get(a, ())]
         seq_b = [f[hash_idx] for f in by_media.get(b, ())]
         d_sym, d_contain = seq_distance(seq_a, seq_b)
-        if d_sym <= params['threshold'] or d_contain <= params['threshold']:
-            scored[(a, b)] = (d_sym, d_contain)
-
-    uf = _UnionFind()
-    for a, b in scored:
+        if d_sym <= threshold:
+            scored[(a, b)] = (d_sym, False)
+        elif d_contain <= threshold:
+            # One is a segment of the other (or an image is a frame of a
+            # video): the overall distance is large, the overlap is not.
+            scored[(a, b)] = (d_contain, True)
+        else:
+            continue
+        neighbours.setdefault(a, set()).add(b)
+        neighbours.setdefault(b, set()).add(a)
         uf.union(a, b)
 
     clusters = {}
-    for mid in {m for pair in scored for m in pair}:
+    for mid in neighbours:
         clusters.setdefault(uf.find(mid), []).append(mid)
+    items_by_id = {mid: _item(mid, meta, media_rows, usernames)
+                   for mid in neighbours}
 
     groups = []
-    for root, ids in clusters.items():
-        if len(ids) < params['min_group']:
-            continue
-        items = [_item(mid, meta, media_rows, usernames) for mid in sorted(ids)]
-        uploaders = {it['uploader'] for it in items}
-        if params['cross_uploader_only'] and len(uploaders) < 2:
-            continue
-        keeper = suggest_keeper(items)
-        for it in items:
-            it['suggested'] = it['id'] == keeper['id']
-        group_pairs = [
-            {'a': a, 'b': b,
-             'distance': round(d_sym, 2),
-             'similarity': similarity_pct(d_sym),
-             'subset': d_contain <= params['threshold'] and d_sym > params['threshold']}
-            for (a, b), (d_sym, d_contain) in scored.items()
-            if a in ids and b in ids
-        ]
-        worst = max((p['distance'] for p in group_pairs), default=float(HASH_BITS))
-        best = min((p['distance'] for p in group_pairs), default=float(HASH_BITS))
-        wasted = sum(it['bytes'] or 0 for it in items if it['id'] != keeper['id'])
-        groups.append({
-            'key': f"g{min(ids)}",
-            'ids': sorted(ids),
-            'items': items,
-            'pairs': sorted(group_pairs, key=lambda p: p['distance']),
-            'keeper_id': keeper['id'],
-            'similarity': similarity_pct(worst),
-            'best_similarity': similarity_pct(best),
-            'distance': round(worst, 2),
-            'wasted': wasted,
-            'size': len(items),
-            'types': sorted({it['ftype'] for it in items}),
-            'uploaders': sorted(uploaders),
-            'cross_uploader': len(uploaders) > 1,
-            'has_subset': any(p['subset'] for p in group_pairs),
-            'newest': max((it['upload_date'] or '' for it in items), default=''),
-        })
+    for ids in clusters.values():
+        for members, keeper_id in keeper_groups(ids, neighbours, items_by_id):
+            if len(members) < params['min_group']:
+                continue
+            items = [items_by_id[m] for m in members]
+            uploaders = {it['uploader'] for it in items}
+            if params['cross_uploader_only'] and len(uploaders) < 2:
+                continue
+            groups.append(_group(items, keeper_id, scored, uploaders))
 
     if params['sort'] == 'newest':
         groups.sort(key=lambda g: g['newest'], reverse=True)
@@ -598,8 +784,41 @@ def _compute_groups(params, dismissed, quarantined):
     }
 
 
+def _group(items, keeper_id, scored, uploaders):
+    """The payload for one group; each item carries how closely it matches
+    the keeper."""
+    worst = 0.0
+    for it in items:
+        it['suggested'] = it['id'] == keeper_id
+        if it['suggested']:
+            it['similarity'], it['subset'] = 100.0, False
+            continue
+        pair = (min(keeper_id, it['id']), max(keeper_id, it['id']))
+        distance, subset = scored[pair]
+        it['similarity'] = similarity_pct(distance)
+        it['subset'] = subset
+        worst = max(worst, distance)
+    ids = [it['id'] for it in items]
+    wasted = sum(it['bytes'] or 0 for it in items if it['id'] != keeper_id)
+    return {
+        'key': f"g{min(ids)}",
+        'ids': ids,
+        'items': items,
+        'keeper_id': keeper_id,
+        'similarity': similarity_pct(worst),
+        'distance': round(worst, 2),
+        'wasted': wasted,
+        'size': len(items),
+        'types': sorted({it['ftype'] for it in items}),
+        'uploaders': sorted(uploaders),
+        'cross_uploader': len(uploaders) > 1,
+        'has_subset': any(it['subset'] for it in items),
+        'newest': max((it['upload_date'] or '' for it in items), default=''),
+    }
+
+
 def _item(mid, meta, media_rows, usernames):
-    source, frames, width, height, bytes_, ftype, hashed_at = meta[mid]
+    _source, frames, width, height, bytes_, ftype, _hashed_at = meta[mid]
     _id, filepath, thumb, uploaded_by, upload_date, tags, _ftype = media_rows[mid]
     return {
         'id': mid,
@@ -614,8 +833,9 @@ def _item(mid, meta, media_rows, usernames):
         'bytes': bytes_,
         'ftype': ftype or 'image',
         'frames': frames,
-        'source': source,
         'suggested': False,
+        'similarity': 100.0,
+        'subset': False,
     }
 
 
@@ -680,6 +900,18 @@ def restore_quarantine(ids, user_id):
     if rows:
         invalidate_groups()
     return restored
+
+
+def unmerge_tags(keeper_id, tags, user_id):
+    """Take back tags a resolve copied onto its keeper — the other half of
+    an immediate Undo. Only the named tags go: anything else on the keeper,
+    including tags added since, stays."""
+    keeper = get_media_by_id(keeper_id)
+    drop = set(tags or ())
+    if not keeper or not drop:
+        return False
+    kept = [t for t in tag_list(keeper['tags']) if t not in drop]
+    return update_media_tags(keeper_id, tag_str(kept), user_id, is_admin=True)
 
 
 def purge_quarantine(ids, user_id):
@@ -751,10 +983,7 @@ def resolve_all(groups, user_id, merge_tags=False, dry_run=True):
 
 # ── Misc helpers for the routes ────────────────────────────────────────────
 # Kept because it binds ALGO_VER: the route asking for the error list has no
-# business knowing which fingerprint version is current. The three neighbours
-# that once sat here — quarantine_list/quarantine_totals/dismissed_list —
-# were argument-free renames of a dupes_db call and added nothing, so the
-# routes now call dupes_db directly.
+# business knowing which fingerprint version is current.
 def hash_errors():
     return dupes_db.fetch_hash_errors(ALGO_VER)
 

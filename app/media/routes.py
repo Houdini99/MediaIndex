@@ -3,9 +3,11 @@
 All persistence calls go through app.media.db; image/video processing
 calls go through app.media.processing.
 """
+import logging
 import mimetypes
 import os
 import random
+import re
 import tempfile
 import threading
 import time
@@ -21,11 +23,13 @@ from .db import (
     get_media_by_ids,
     get_media_by_id,
     get_media_by_hash,
+    get_media_by_sources,
     get_privacy_for_file,
     get_usernames_for_media,
     get_username_by_id,
     get_user_id_by_username,
     get_tag_statistics,
+    record_source,
     delete_media,
     update_media_tags,
     bulk_edit_tags,
@@ -578,7 +582,12 @@ def _duplicate_of(fh):
     Discord channel, and it must not learn another user's private tags or
     ownership just by re-posting a file that happens to hash the same.
     """
-    row = get_media_by_hash(fh)
+    return _describe_media(get_media_by_hash(fh))
+
+
+def _describe_media(row):
+    """The duplicate_of description of a (id, filepath, thumb, tags,
+    uploaded_by, is_private) row, or None for no row."""
     if not row:
         return None
     mid, filepath, _thumb, tags, owner, is_private = row
@@ -608,6 +617,11 @@ def api_upload():
     Each result carries `status` ('ok' | 'duplicate' | 'error'), the
     content hash, and — for a duplicate — `duplicate_of`, describing the
     item already holding that hash.
+
+    `source` / `source_<i>` name the link a file was fetched from (see
+    _source_arg); the stored item remembers it, whether it was new or a
+    duplicate, so /api/sources/known can answer for it next time. Honored
+    for DELEGATED_UPLOADERS only, like `uploaded_for`.
     """
     user = _api_user()
     if user is None:
@@ -626,6 +640,8 @@ def api_upload():
                      and get_user_id_by_username(delegate) is None)
     tags = request.form.get('tags', '')
     private = request.form.get('private', '')
+    delegated = user['username'] in Config.DELEGATED_UPLOADERS
+    source = request.form.get('source', '')
     results = []
     for i, f in enumerate(files):
         is_private = form_flag(request.form.get(f'private_{i}', private))
@@ -644,9 +660,66 @@ def api_upload():
             entry['detail'] = 'unsupported file type'
         elif status == 'duplicate':
             entry['duplicate_of'] = _duplicate_of(fh)
+        if status != 'error' and delegated:
+            _remember_source(request.form.get(f'source_{i}', source), fh)
         results.append(entry)
     return jsonify({'results': results,
                     'uploaded_by': get_username_by_id(uid) or user['username']})
+
+
+#: A source id as the bots build it: a short scheme, a colon, and an
+#: plain identifier — `mega:<folder>/<node>`, `bunkr:<slug>`. Never a
+#: full URL (no `//`, `#` or `?`): a MEGA link's key must not reach the
+#: index.
+_SOURCE_RE = re.compile(r'[a-z]{2,16}:(?!/)[A-Za-z0-9._~/-]{1,300}')
+
+#: Most source ids one /api/sources/known call may ask about.
+SOURCES_PER_CALL = 500
+
+
+def _source_arg(raw):
+    """A valid source id from a request value, or None."""
+    raw = raw.strip() if isinstance(raw, str) else ''
+    return raw if _SOURCE_RE.fullmatch(raw) else None
+
+
+def _remember_source(raw, fh):
+    """Record an upload's source; never fails the upload over it."""
+    source = _source_arg(raw)
+    if not source:
+        return
+    try:
+        record_source(source, fh)
+    except Exception:
+        logging.exception("upload: could not record the source of %s", fh)
+
+
+@media_bp.route('/api/sources/known', methods=['POST'])
+@csrf.exempt
+@limiter.limit("120 per minute")
+def api_sources_known():
+    """Which of these source ids already brought an item into the index.
+
+    JSON `{"sources": [...]}`, at most SOURCES_PER_CALL of them; answers
+    `{"known": {source: description}}` with the same description a
+    duplicate upload gets (and the same silence about private items), so a
+    bot can skip a link's files it fetched before without downloading them
+    again. DELEGATED_UPLOADERS only: it says what the index holds.
+    """
+    refused = _refuse_non_delegated()
+    if refused:
+        return refused
+    body = request.get_json(silent=True)
+    raw = body.get('sources') if isinstance(body, dict) else None
+    if not isinstance(raw, list):
+        return jsonify({'error': 'sources must be a list'}), 400
+    if len(raw) > SOURCES_PER_CALL:
+        return jsonify({'error': f'at most {SOURCES_PER_CALL} sources '
+                                 f'per call'}), 400
+    sources = {s for s in map(_source_arg, raw) if s}
+    rows = get_media_by_sources(sources)
+    return jsonify({'known': {s: _describe_media(row)
+                              for s, row in rows.items()}})
 
 
 # ── Telegram identity lookup (Telegram bot) ───────────────────────────────

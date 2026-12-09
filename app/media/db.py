@@ -16,6 +16,7 @@ admin view depends on the physical column order of media.media. With
 uploader, `m[6]` date), adding a column in the wrong position would
 silently corrupt the JSON API instead of raising.
 """
+import hashlib
 import logging
 import os
 
@@ -314,6 +315,44 @@ def get_media_by_hash(fh):
             "SELECT id, filepath, thumb, tags, uploaded_by, is_private "
             "FROM media.media WHERE filehash=%s LIMIT 1",
             (fh,)).fetchone()
+
+
+def _source_key(source):
+    """The stored form of a source id (see media.media_source)."""
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
+def record_source(source, filehash):
+    """Remember that the item holding `filehash` came from `source`.
+
+    A source seen again re-points to the latest item: the old one may be
+    gone, or the link may now serve a different file.
+    """
+    if not source or not filehash:
+        return
+    with db_conn() as conn:
+        conn.execute(
+            "INSERT INTO media.media_source (source_key, media_id) "
+            "SELECT %s, id FROM media.media WHERE filehash=%s "
+            "ON CONFLICT (source_key) DO UPDATE "
+            "SET media_id=EXCLUDED.media_id, added_at=now()",
+            (_source_key(source), filehash))
+
+
+def get_media_by_sources(sources):
+    """{source: (id, filepath, thumb, tags, uploaded_by, is_private)} for
+    each of `sources` an item is known to have come from."""
+    keys = {_source_key(s): s for s in sources if s}
+    if not keys:
+        return {}
+    with db_conn() as conn:
+        rows = conn.execute(
+            "SELECT s.source_key, m.id, m.filepath, m.thumb, m.tags, "
+            "m.uploaded_by, m.is_private "
+            "FROM media.media_source s JOIN media.media m ON m.id = s.media_id "
+            "WHERE s.source_key = ANY(%s)",
+            (list(keys),)).fetchall()
+    return {keys[row[0]]: tuple(row[1:]) for row in rows}
 
 
 def get_tag_statistics(viewer_id=None):

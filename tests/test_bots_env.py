@@ -67,6 +67,26 @@ def test_num_without_a_default_is_required(monkeypatch):
 
 
 @pytest.mark.parametrize('value, expected', [
+    (None, ''), ('', ''), (' http://warp:8080 ', 'http://warp:8080'),
+])
+def test_the_real_debrid_proxy_is_optional(monkeypatch, value, expected):
+    monkeypatch.delenv('REAL_DEBRID_PROXY', raising=False)
+    if value is not None:
+        monkeypatch.setenv('REAL_DEBRID_PROXY', value)
+    assert env.realdebrid_proxy() == expected
+
+
+@pytest.mark.parametrize('value', ['warp:8080', 'socks5://warp:1080'])
+def test_a_real_debrid_proxy_that_is_not_http_stops_the_bot(monkeypatch,
+                                                            value):
+    """aiohttp only speaks to http:// proxies; anything else would only
+    surface as Real-Debrid failing, file after file."""
+    monkeypatch.setenv('REAL_DEBRID_PROXY', value)
+    with pytest.raises(RuntimeError, match='REAL_DEBRID_PROXY must be'):
+        env.realdebrid_proxy()
+
+
+@pytest.mark.parametrize('value, expected', [
     (None, True), ('', True), ('true', True), ('false', False),
     ('FALSE ', False), ('no', True), ('0', True),
 ])

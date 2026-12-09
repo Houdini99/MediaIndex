@@ -90,6 +90,7 @@ Multipart form fields:
 | `private` | `1`, `on` or `true` to store every file as private |
 | `tags_<i>`, `private_<i>` | Override `tags` / `private` for the file at position `i` (from 0) |
 | `uploaded_for` | Username to file the upload under. Only honoured for accounts in `DELEGATED_UPLOADERS`; others always upload as themselves. |
+| `source`, `source_<i>` | The link a file was fetched from, as a bot's source id (`mega:<folder>/<file>`, `bunkr:<slug>`), for `POST /api/sources/known`. Recorded for a new file and for a duplicate. Only honoured for accounts in `DELEGATED_UPLOADERS`, and never a full URL. |
 
 The answer lists one result per file:
 
@@ -133,6 +134,7 @@ These use the app password and only answer accounts listed in
 | `GET /api/site-logins` | Which sites have a stored login (names and status only) |
 | `GET /api/site-logins/cookies?url=<link>` | The `cookies.txt` to download that link with: its site's login, else *Other sites*. `404` when neither is stored. |
 | `PUT /api/site-logins/<site>/cookies` | Store the cookies a download refreshed. `409` if the login was replaced or removed meanwhile, `422` if the new cookies would log the site out. |
+| `POST /api/sources/known` | Which source ids already brought an item into the index: JSON `{"sources": [...]}`, at most 500. Answers `{"known": {source: duplicate_of}}`, with the same `duplicate_of` an upload gets. |
 
 Discord and Telegram IDs are sent as strings, since 19-digit numbers don't
 survive a JavaScript number.
@@ -157,6 +159,7 @@ Admin only, with the session.
 | `GET /admin/duplicates` | Duplicate finder |
 | `POST /admin/duplicates/scan`, `…/cancel`, `GET …/status` | Start or cancel a fingerprint scan, and its progress |
 | `GET /admin/duplicates/groups`, `GET …/export.csv` | Duplicate groups as JSON or CSV |
+| `GET /admin/duplicates/panels` | The quarantine, not-duplicates and failures lists as HTML, for the page to refresh |
 | `POST /admin/duplicates/resolve`, `…/resolve-all` | Move duplicates to the quarantine |
 | `POST /admin/duplicates/dismiss`, `…/undismiss` | Mark a group as not duplicates, or undo that |
 | `POST /admin/duplicates/quarantine/restore`, `…/purge` | Restore quarantined items, or delete them |

@@ -34,9 +34,18 @@ class FakeRedis:
         members = [m.encode() for _, m in due][start:]
         return members[:num] if num is not None else members
 
+    async def zrange(self, key, start, end):
+        self._check()
+        return [m.encode() for _, m in sorted((s, m)
+                                              for m, s in self.z.items())]
+
     async def zcard(self, key):
         self._check()
         return len(self.z)
+
+    async def zscore(self, key, member):
+        self._check()
+        return self.z.get(member)
 
     async def aclose(self):
         self.closed = True
@@ -61,7 +70,8 @@ class FakePipeline:
         self.ops.append(lambda: self.r.h.get(field))
 
     def zrem(self, key, member):
-        self.ops.append(lambda: self.r.z.pop(member, None))
+        # Like Redis: how many members it removed.
+        self.ops.append(lambda: int(self.r.z.pop(member, None) is not None))
 
     def hdel(self, key, field):
         self.ops.append(lambda: self.r.h.pop(field, None))
@@ -140,6 +150,35 @@ def test_due_claims_ready_entries_and_increments_attempts(queue):
     assert entry['tags'] == ['cats']
 
 
+def test_a_stopped_message_s_retry_is_dropped(queue):
+    run(queue.schedule(1, 2, 'network error'))
+    assert run(queue.queued(1, 2)) is True
+    assert run(queue.drop(1, 2)) is True
+    assert run(queue.queued(1, 2)) is False
+    assert queue._redis.h == {} and run(queue.pending()) == 0
+    assert run(queue.drop(1, 2)) is False         # nothing left to drop
+
+
+def test_queued_and_drop_survive_a_redis_outage(queue):
+    queue._redis.fail = True
+    assert run(queue.queued(1, 2)) is False
+    assert run(queue.drop(1, 2)) is False
+
+
+def test_the_settled_sources_ride_along_with_a_retry(queue):
+    run(queue.schedule(1, 2, 'network error', done={'b1b1', 'a0a0'}))
+    queue._redis.z['1:2'] = 0
+    [entry] = run(queue.due())
+    assert entry['done'] == ['a0a0', 'b1b1']
+
+
+def test_an_entry_from_before_settled_sources_reads_as_none(queue):
+    run(queue.schedule(1, 2, 'network error'))
+    queue._redis.z['1:2'] = 0
+    [entry] = run(queue.due())
+    assert entry['done'] == []
+
+
 def test_claiming_removes_the_entry_from_redis(queue):
     run(queue.schedule(1, 2, 'boom'))
     queue._redis.z['1:2'] = 0
@@ -167,3 +206,44 @@ def test_close_releases_the_client(queue):
     fake = queue._redis
     run(queue.close())
     assert fake.closed and queue._redis is None
+
+
+# ── The shared queue (bots_common/retry.py) ───────────────────────────────
+def test_the_shared_queue_stores_whatever_state_the_bot_gives_it():
+    from bots_common.retry import RetryQueue
+    q = RetryQueue('redis://fake', 'telegram:ingest_retry')
+    q._redis = FakeRedis()
+    run(q.schedule(7, 70, 'quota', 0,
+                   state={'items': [{'url': 'u'}], 'user_id': 7}))
+    state = json.loads(q._redis.h['7:70'])
+    assert state['items'] == [{'url': 'u'}] and state['user_id'] == 7
+    assert state['reason'] == 'quota' and state['channel_id'] == 7
+
+
+def test_the_bot_s_state_cannot_overwrite_the_queue_s_own_fields():
+    from bots_common.retry import RetryQueue
+    q = RetryQueue('redis://fake', 'k')
+    q._redis = FakeRedis()
+    run(q.schedule(7, 70, 'real', 2, state={'attempts': 99, 'reason': 'x'}))
+    state = json.loads(q._redis.h['7:70'])
+    assert state['attempts'] == 2 and state['reason'] == 'real'
+
+
+def test_drop_all_forgets_every_retry_of_one_chat(queue):
+    run(queue.schedule(7, 70, 'a'))
+    run(queue.schedule(7, 71, 'b'))
+    run(queue.schedule(8, 80, 'c'))
+    assert run(queue.drop_all(7)) == 2
+    assert set(queue._redis.z) == {'8:80'} and set(queue._redis.h) == {'8:80'}
+    assert run(queue.drop_all(7)) == 0
+
+
+def test_drop_all_does_not_mistake_a_longer_chat_id(queue):
+    run(queue.schedule(77, 1, 'a'))
+    assert run(queue.drop_all(7)) == 0
+
+
+def test_drop_all_survives_a_redis_outage(queue):
+    run(queue.schedule(7, 70, 'a'))
+    queue._redis.fail = True
+    assert run(queue.drop_all(7)) == 0

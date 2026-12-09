@@ -18,7 +18,7 @@ Pure I/O and arithmetic: no Flask, no SQL, mirroring processing.py.
 """
 
 import numpy as np
-from PIL import Image, ImageSequence
+from PIL import Image, ImageOps
 
 # Bump when a hash definition changes: stored hashes carry the version they
 # were computed with, and a scan re-hashes anything computed under an older
@@ -28,15 +28,30 @@ from PIL import Image, ImageSequence
 #    after t). Version 1 picked frames by index arithmetic: usually the
 #    same frame, sometimes its neighbour — close enough to match, but not
 #    a difference worth letting two fingerprints of one clip carry.
-ALGO_VER = 2
+# 3: stills are hashed from the original file, decoded at reduced scale,
+#    never from the thumbnail (a placeholder thumbnail made every item
+#    that has one match every other); video frames are shrunk inside
+#    ffmpeg; featureless video frames (black fades, solid colour) are
+#    dropped, because they all hash alike and matched unrelated clips.
+ALGO_VER = 3
 
 HASH_BITS = 64
 _MASK64 = (1 << 64) - 1
 _PHASH_IMG = 32          # DCT input size
 _PHASH_BLOCK = 8         # low-frequency block kept (8x8 = 64 bits)
 
-# Default number of frames sampled from a video.
+# Number of frames sampled from a video.
 DEFAULT_VIDEO_FRAMES = 5
+
+# Frames are shrunk to fit this box before hashing. The hashes only look at
+# 32x32 pixels, so decoding more is wasted work: a JPEG is decoded at a
+# reduced scale (draft mode) and a video frame is scaled inside ffmpeg.
+DECODE_SIDE = 256
+
+# A frame whose 32x32 grayscale varies less than this (standard deviation,
+# 0-255 scale) carries no picture to compare: every black fade or solid
+# screen hashes to nearly the same value and "matches" every other one.
+FLAT_STDDEV = 3.0
 
 
 # ── Bit helpers ────────────────────────────────────────────────────────────
@@ -96,21 +111,38 @@ def hash_frame(img):
     return phash64(img), dhash64(img), ahash64(img)
 
 
+def is_flat(img):
+    """True for a featureless frame: a black fade, a solid colour."""
+    return float(_gray(img, (_PHASH_IMG, _PHASH_IMG)).std()) < FLAT_STDDEV
+
+
 # ── Source readers ─────────────────────────────────────────────────────────
+def _upright_size(img):
+    """(width, height) as displayed, honouring the EXIF Orientation tag."""
+    width, height = img.size
+    try:
+        if img.getexif().get(0x0112) in (5, 6, 7, 8):
+            return height, width
+    except Exception:
+        pass
+    return width, height
+
+
 def hash_image_file(path):
-    """Fingerprint a still image, GIF or PNG thumbnail.
+    """Fingerprint a still image or GIF from its original file.
 
     Returns (frames, width, height) where `frames` is a one-element list of
-    (phash, dhash, ahash). Animated GIFs are represented by their first
-    frame — the same frame the thumbnail pipeline picks, so a GIF and its
-    thumbnail fingerprint alike.
+    (phash, dhash, ahash) and the size is the original's, upright. Animated
+    GIFs are represented by their first frame — the frame the thumbnail
+    shows. The image is decoded at reduced scale where the format allows
+    (a 24 MP JPEG decodes at 1/8 size) and turned upright first, like the
+    thumbnail, so a re-saved copy without the EXIF flag still matches.
     """
     with Image.open(path) as img:
-        width, height = img.size
-        if getattr(img, 'is_animated', False):
-            frame = next(ImageSequence.Iterator(img)).convert('RGB')
-        else:
-            frame = img.convert('RGB')
+        width, height = _upright_size(img)
+        img.draft('RGB', (DECODE_SIDE, DECODE_SIDE))   # JPEG only; no-op otherwise
+        img.thumbnail((DECODE_SIDE, DECODE_SIDE))      # first frame of a GIF
+        frame = ImageOps.exif_transpose(img).convert('RGB')
         return [hash_frame(frame)], width, height
 
 
@@ -120,15 +152,17 @@ def hash_video_frames(path, count=DEFAULT_VIDEO_FRAMES, timeout=180.0,
 
     Samples at duration*(i+1)/(count+1) so the black lead-in and the
     trailing frame — the two least distinctive parts of most clips — are
-    skipped. Frames that fail to decode are dropped rather than aborting;
-    a clip that yields nothing raises, and the caller records the failure.
+    skipped. Frames that fail to decode are dropped rather than aborting,
+    and so are featureless ones (unless every frame is: a blank clip is
+    still fingerprinted as blank). A clip that yields nothing raises, and
+    the caller records the failure.
 
     The whole item is bounded by `timeout` seconds, and `keepalive` (see
     app.media.ffmpeg.run) can cancel it between polls — the scan must stay
     cancellable in the middle of a slow clip.
 
-    Returns (frames, width, height), the size being that of the decoded
-    (rotation-corrected) frames.
+    Returns (frames, width, height), the size being the displayed
+    (rotation-corrected) size of the video.
     """
     from . import ffmpeg
 
@@ -136,23 +170,28 @@ def hash_video_frames(path, count=DEFAULT_VIDEO_FRAMES, timeout=180.0,
         timeout, f'gave up after {timeout:.0f}s — the video decoder stopped '
                  'responding').left
 
-    duration = ffmpeg.duration(path, left(), keepalive)
+    info = ffmpeg.probe(path, left(), keepalive)
+    duration = info['duration']
     if not duration:
         # Broken metadata: take what we can from the head of the clip.
         timestamps = [0.5]
     else:
         timestamps = [duration * (i + 1) / (count + 1) for i in range(count)]
-    frames, size = [], None
+    frames, flat, size = [], [], None
     for t in timestamps:
         try:
-            img = ffmpeg.frame_at(path, t, left(), keepalive)
+            img = ffmpeg.frame_at(path, t, left(), keepalive,
+                                  max_side=DECODE_SIDE)
         except (ValueError, RuntimeError):
             continue                    # this frame would not decode
         size = size or img.size
-        frames.append(hash_frame(img))
+        (flat if is_flat(img) else frames).append(hash_frame(img))
+    frames = frames or flat
     if not frames:
         raise ValueError("no decodable frames")
-    return frames, size[0], size[1]
+    width = info['width'] or size[0]
+    height = info['height'] or size[1]
+    return frames, width, height
 
 
 # ── Sequence distance ──────────────────────────────────────────────────────

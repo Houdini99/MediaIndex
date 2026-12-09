@@ -69,51 +69,72 @@ as orphans, because an upload in progress looks like one for a moment.
 
 Uploads with exactly the same bytes are rejected automatically. The
 duplicate finder (`/admin/duplicates`) finds the rest: the same picture
-saved at another quality, a screenshot of a video, a re-encoded copy from
-another source.
+saved at another size or quality, a screenshot of a video, a re-encoded
+copy from another source.
 
-**Scanning.** A scan computes three perceptual fingerprints (pHash, dHash
-and aHash) for every public item. Images and GIFs are fingerprinted from
-their thumbnail, which is fast, or from the original file, which is more
-precise; you choose per scan. Videos are always sampled frame by frame
-from the file, so a re-encoded copy is recognised even if its first frame
-differs.
+**Scanning.** Press **Scan**. A scan computes three perceptual
+fingerprints (pHash, dHash and aHash) for every public item that doesn't
+have one yet, so after the first scan it only takes seconds. Photos and
+GIFs are read from the original file at reduced size, which takes
+milliseconds. Videos are sampled at five points from the file, so a
+re-encoded copy is recognised even if its first frame differs. A few items
+are fingerprinted at the same time.
 
-- The scan runs in the background with a progress bar, an estimated time
-  and a **Cancel** button, which takes effect even in the middle of a
-  video.
-- It only fingerprints what is new since the last scan.
-- A video that takes longer than `DUPE_ITEM_TIMEOUT` (180 seconds) to
-  decode is stopped and listed as *could not be fingerprinted*; the scan
-  carries on with the next item.
+- Photos and GIFs go first, so most of the library can be compared within
+  a minute, while the videos carry on.
+- The progress panel updates every second. It shows photos and videos
+  done out of those left to do, items per second, the time left, and the
+  videos being worked on. When the scan ends it says what happened.
+- **Stop scan** takes effect within a second or two, even in the middle of
+  a video. Everything fingerprinted until then is kept, and the next scan
+  picks up where this one stopped. The same applies when the server
+  restarts during a scan: the page says the scan stopped responding, and
+  the scan slot is freed within 90 seconds.
+- **Options → Rescan everything** recomputes every fingerprint. Each item
+  keeps its old fingerprint until its new one is written, so stopping a
+  rescan loses nothing.
+- Black or single-colour video frames, such as fades, are not
+  fingerprinted, because they look alike in every clip.
+- A file that can't be read, or a video that takes longer than
+  `DUPE_ITEM_TIMEOUT` (180 seconds), is listed under *Could not be read*
+  and skipped by later scans. **Try these again** retries them.
 - **Private media is never scanned**, and private thumbnails are never
   shown.
 
-**Matching.** Choose the fingerprint (pHash, dHash, aHash, or pHash and
-dHash together) and how many bits may differ. Groups update immediately,
-without scanning again. Because a video is compared frame by frame, an
-image that is a frame of a video lands in the video's group, and a short
-clip that is part of a longer one is shown as a *subset match*.
+**Matching.** Choose how alike two items must be: *Exact copies*,
+*Strict*, *Balanced* or *Loose*. Groups update immediately, without
+scanning again. Filter by photos, GIFs and videos, sort by similarity,
+space you would free, number of copies or date, or show only groups with
+more than one uploader. **Advanced** has the fingerprint to compare (pHash,
+dHash, aHash, or pHash and dHash together), the exact number of bits that
+may differ, and the minimum number of copies per group. Because a video is
+compared frame by frame, an image that is a frame of a video lands in the
+video's group, and a short clip that is part of a longer one is marked
+*part of a longer clip*.
 
-**Groups** show the items side by side with resolution, file size,
-uploader, date and tags. The best copy is marked with ★: the most pixels,
-then the largest file, then the most tags, then the oldest. You can pick
-another one. Sort by similarity, space you would free, or group size;
-show only groups with more than one uploader; or export everything as
-CSV.
+**Groups** are built around the best copy, marked ★: the most pixels,
+then the largest file, then the most tags, then the oldest. Every other
+copy in a group matches that copy directly, with its match shown on its
+tile. When A looks like B and B looks like C but A and C don't look alike,
+A and C are not put in the same group. Each tile shows resolution, file
+size, uploader, date and tags. Click another picture to keep that one
+instead. **Export CSV** saves every group.
 
 **Resolving takes two steps, and the first can be undone.**
 
-1. **Resolve** keeps the chosen copy and moves the others to the
-   **quarantine**. They are tagged `dupe` and `dupe-of:<id>`, and their old
-   tags are saved, so a restore puts them back exactly. You can merge the
-   other copies' tags onto the one you keep first, so no tagging work is
-   lost.
-2. **Purge** deletes what is in the quarantine, files and thumbnails
-   included. Nothing is deleted before you purge.
+1. **Keep · quarantine the others** keeps the chosen copy and moves the
+   others to the **quarantine**. They are tagged `dupe` and `dupe-of:<id>`,
+   and their old tags are saved, so a restore puts them back exactly. You
+   can copy their tags onto the copy you keep first, so no tagging work is
+   lost. **Undo** on the card reverses it, including the copied tags.
+   **Resolve all** does this for every group at the current settings,
+   after showing how many items it will move.
+2. **Delete** in the quarantine removes items for good, files and
+   thumbnails included. Nothing is deleted before that.
 
-**Not duplicates** hides a group for good. Hidden groups are listed and
-can be brought back.
+**Not duplicates** hides a group for good. Hidden pairs are listed under
+*Not duplicates* and can be brought back; **Undo** on the card also brings
+them back.
 
 ## Site logins
 
