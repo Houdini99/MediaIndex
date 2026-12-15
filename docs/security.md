@@ -119,9 +119,16 @@ the app sees the proxy's address, and the client's address arrives in the
   strict-origin-when-cross-origin`, and `X-Robots-Tag: noindex` so search
   engines stay away. `X-XSS-Protection` is set to `0` on purpose: the old
   browser filter it controls caused problems of its own.
-- Pages are never cached. Media and thumbnails are cached privately by the
-  browser for a year: their names are content hashes, so a file never
-  changes under the same name.
+- Pages are never cached. Thumbnails are cached privately by the browser
+  for a year: their names are content hashes, so a file never changes
+  under the same name. Media files keep their uploaded name, which a new
+  upload can reuse once the item is deleted. The app therefore links them
+  as `/media/<name>?v=<hash prefix>`, and only such a link is cached for a
+  year. A link without a matching `v` is checked with the server each time.
+- Uploaded file names are cleaned before they are stored: folder parts,
+  control and text-direction characters are removed, and characters
+  Windows refuses become `_`. A name is claimed atomically, so two uploads
+  with the same name never overwrite each other.
 - Every media and thumbnail request checks that the viewer may see that
   item.
 

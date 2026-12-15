@@ -2,9 +2,9 @@
 
 Shared by the upload route and the staging-queue promote step. The caller
 must deliver the file into Config.UPLOAD_FOLDER first (a temp name is fine)
-so the rename to the final content-addressed name never crosses filesystem
-boundaries; only the staging→UPLOAD_FOLDER hop may cross a Docker bind
-mount, and that is the caller's shutil.move.
+so the rename to the final name never crosses filesystem boundaries; only
+the staging→UPLOAD_FOLDER hop may cross a Docker bind mount, and that is
+the caller's shutil.move.
 """
 import os
 import shutil
@@ -15,6 +15,7 @@ from ..config import Config
 from ..files import remove_if_exists
 from ..notifications import build_media_event, publish_event
 from .crypto import ENC_SUFFIX, decrypt_file, enc_name, encrypt_file, strip_enc
+from .naming import claim_name
 from .db import (
     get_media_privacy_state,
     get_privacy_for_file,
@@ -35,9 +36,16 @@ from .tasks import enqueue_video_thumb
 
 
 def ingest_file(tmp_path, ext, tags, uid, is_private, premade_thumb=None,
-                filehash=None):
+                filehash=None, original_name=None):
     """Take ownership of `tmp_path` (already inside Config.UPLOAD_FOLDER) and
-    index it as `<sha256>.<ext>`.
+    index it.
+
+    The file is stored under `original_name`, the name it was uploaded
+    with, cleaned and made unique by naming.claim_name (`IMG_1.jpg`,
+    `IMG_1 (2).jpg`, …). Without one it is named after its hash,
+    `<sha256>.<ext>`, as every file was before names were kept.
+    The thumbnail is always `<sha256>.png`: nobody sees its name, and the
+    filehash is unique, so it never needs the same care.
 
     `premade_thumb` is an already-rendered thumbnail to copy instead of
     generating one (the staging scanner pre-renders video thumbs, saving an
@@ -59,15 +67,18 @@ def ingest_file(tmp_path, ext, tags, uid, is_private, premade_thumb=None,
     # the plaintext ones.
     #
     # A private upload is encrypted straight to the `.enc` names, never
-    # written as `<hash>.<ext>` first and then deleted: that name is
-    # content-addressed, so a *concurrent* public upload of the same bytes
-    # may already own it and have a row pointing at it. Deleting it would
-    # leave that row referencing a missing file — silent data loss, visible
-    # only to the integrity scan. The same goes for `<hash>.png`, the
-    # thumbnail. This way the two privacy variants never share a path.
+    # written as the plain name first and then deleted: a *concurrent*
+    # public upload of the same bytes may already own `<hash>.png` (the
+    # thumbnail) and have a row pointing at it. Deleting it would leave that
+    # row referencing a missing file — silent data loss, visible only to the
+    # integrity scan. This way the two privacy variants never share a path.
+    #
+    # The media name is claimed (created empty, exclusively) rather than
+    # just computed: two uploads both called `IMG_0001.jpg` must not rename
+    # over each other. claim_name keeps the name free in both privacy forms.
     is_video = ext in Config.ALLOWED_VIDEO_EXT
     suffix = ENC_SUFFIX if is_private else ''
-    final = os.path.join(Config.UPLOAD_FOLDER, f"{fh}.{ext}{suffix}")
+    final = claim_name(original_name or f"{fh}.{ext}", ext, is_private)
     tpath = os.path.join(Config.THUMB_FOLDER, f"{fh}.png{suffix}")
     key = get_or_create_user_enc_key(uid) if is_private else None
 
@@ -78,6 +89,7 @@ def ingest_file(tmp_path, ext, tags, uid, is_private, premade_thumb=None,
     plain_thumb = tpath if not is_private else os.path.join(
         Config.tmp_dir(), f"ingest-{fh}.png")
     has_real_thumb = False
+    placed = False
     try:
         if premade_thumb and os.path.exists(premade_thumb):
             shutil.copyfile(premade_thumb, plain_thumb)
@@ -92,15 +104,25 @@ def ingest_file(tmp_path, ext, tags, uid, is_private, premade_thumb=None,
         if is_private:
             encrypt_file(plain_thumb, tpath, key)
             encrypt_file(tmp_path, final, key)
+            placed = True
             os.remove(tmp_path)
         else:
-            os.rename(tmp_path, final)
+            os.replace(tmp_path, final)
+            placed = True
             # The upload routes create tmp_path with tempfile, which makes it
             # 0600, and a rename keeps the mode. Without this, uploads would
             # be readable by root alone, unlike the 0644 of every file
             # written any other way, and host-side tooling running as the
             # owning user (backups, rsync) would silently skip them.
             os.chmod(final, 0o644)
+    except BaseException:
+        # Give the claimed name back: it is either still the empty
+        # placeholder claim_name made or a half-written encryption. The
+        # upload itself stays at tmp_path, as before, for the caller (or
+        # the orphan cleanup) to deal with.
+        if not placed:
+            remove_if_exists(final)
+        raise
     finally:
         if is_private:
             remove_if_exists(plain_thumb)
@@ -126,10 +148,11 @@ def ingest_file(tmp_path, ext, tags, uid, is_private, premade_thumb=None,
         return 'ok', fh
     # Lost the dedup race (another request inserted the same filehash
     # first) — remove what this request wrote, except files the winning
-    # row itself references (same hash means the loser's paths usually
-    # ARE the winner's files).
-    for p in (final, tpath):
-        if os.path.exists(p) and not get_privacy_for_file(os.path.basename(p)):
+    # row itself references (same hash means the loser's thumbnail path
+    # usually IS the winner's; the media name was claimed, so it is ours).
+    for p, kind in ((final, 'media'), (tpath, 'thumb')):
+        if (os.path.exists(p)
+                and not get_privacy_for_file(os.path.basename(p), kind)):
             remove_if_exists(p)
     return 'duplicate', fh
 

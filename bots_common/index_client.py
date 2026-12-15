@@ -58,16 +58,21 @@ class UploadResult:
     collided with ({'id', 'is_private', …}), or None when the index could
     not name one. It withholds everything but the id for private items,
     on purpose.
+
+    `filepath` is the name a new item was stored under (`/media/<it>`
+    serves it); None for anything else, or from an index too old to say.
     """
-    __slots__ = ('status', 'detail', 'filehash', 'duplicate', 'retryable')
+    __slots__ = ('status', 'detail', 'filehash', 'duplicate', 'retryable',
+                 'filepath')
 
     def __init__(self, status, detail=None, filehash=None, duplicate=None,
-                 retryable=False):
+                 retryable=False, filepath=None):
         self.status = status
         self.detail = detail
         self.filehash = filehash
         self.duplicate = duplicate
         self.retryable = retryable
+        self.filepath = filepath
 
 
 class IndexClient:
@@ -263,6 +268,10 @@ class IndexClient:
             form.add_field('private', '1')
         if source:
             form.add_field('source', source)
+        # The index stores the file under this name. aiohttp percent-encodes
+        # the multipart filename below (`a b.mp4` → `a%20b.mp4`), so the
+        # name also goes as a plain field, which arrives exactly as sent.
+        form.add_field('filename', filename)
         with open(path, 'rb') as fh:
             form.add_field('file', fh, filename=filename,
                            content_type='application/octet-stream')
@@ -295,4 +304,5 @@ class IndexClient:
         return UploadResult(result.get('status', 'error'),
                             detail=result.get('detail'),
                             filehash=result.get('filehash'),
-                            duplicate=result.get('duplicate_of'))
+                            duplicate=result.get('duplicate_of'),
+                            filepath=result.get('filepath'))

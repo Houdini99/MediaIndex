@@ -96,7 +96,8 @@ def test_a_private_file_costs_one_privacy_lookup(client, private_upload, monkeyp
     calls = []
     real = routes.get_privacy_for_file
     monkeypatch.setattr(routes, 'get_privacy_for_file',
-                        lambda fname: calls.append(fname) or real(fname))
+                        lambda fname, kind=None: calls.append(fname)
+                        or real(fname, kind))
     fname, data = private_upload
     resp = client.get(f'/media/{fname}')
     assert resp.status_code == 200 and resp.data == data

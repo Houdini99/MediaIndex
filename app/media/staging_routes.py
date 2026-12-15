@@ -173,8 +173,11 @@ def staging_promote(sid):
             tpath = staging_db.staging_thumb_path(row['thumb'])
             if os.path.exists(tpath):
                 premade = tpath
+        # The WebDAV file's own name (not its folder path) is the name the
+        # item keeps.
         status, _fh = ingest_file(tmp, ext, tags, g.user['id'], is_private,
-                                  premade_thumb=premade)
+                                  premade_thumb=premade,
+                                  original_name=os.path.basename(row['fname']))
         # Either way the file has left staging: clear the queue entry.
         staging_db.remove_staging_thumb(row['thumb'])
         staging_db.delete_staging_row(sid)

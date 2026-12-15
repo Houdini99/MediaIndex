@@ -18,7 +18,7 @@ from app.media import dupes_db, ffmpeg
 from app.media.db import insert_media, get_media_by_id
 from app.media.phash import (
     ALGO_VER, hamming, hash_frame, hash_image_file, hash_video_frames,
-    is_flat, seq_distance, similarity_pct,
+    is_flat, seq_directed, seq_distance, similarity_pct,
 )
 
 
@@ -109,9 +109,19 @@ def _set_fingerprint(mid, phash, width=100, height=100, bytes_=100,
                              bytes_, ftype)], [], ALGO_VER)
 
 
+def _set_frames(mid, hashes, ftype, width=100, height=100, bytes_=100):
+    """Overwrite one item's fingerprint with hand-made frames."""
+    dupes_db.store_results([(mid, [(h, h, h) for h in hashes], width, height,
+                             bytes_, ftype)], [], ALGO_VER)
+
+
 def _bits(n, shift=0):
     """A 64-bit value with `n` low bits set, shifted left by `shift`."""
     return ((1 << n) - 1) << shift
+
+
+# Four frames of a clip, 32 bits apart from each other.
+CLIP = [_bits(16, 0), _bits(16, 16), _bits(16, 32), _bits(16, 48)]
 
 
 # ── Hashing ────────────────────────────────────────────────────────────────
@@ -193,6 +203,14 @@ def test_seq_distance_symmetric_and_containment():
     sym, contain = seq_distance([a], [b, c, c])
     assert contain == 1.0
     assert sym > contain
+
+
+def test_seq_directed_tells_which_one_is_the_part():
+    short, long_ = CLIP[1:3], CLIP
+    short_in_long, long_in_short = seq_directed(short, long_)
+    assert short_in_long == 0.0
+    assert long_in_short == 16.0          # two of four frames are 32 bits off
+    assert seq_distance(short, long_) == (8.0, 0.0)
 
 
 def test_similarity_pct_endpoints():
@@ -662,6 +680,71 @@ def test_a_chain_of_matches_is_not_one_group(app, admin):
     _set_fingerprint(b, _bits(7), width=800)
     groups = dupes.find_groups(dupes.normalize_params({}))['groups']
     assert [(g['ids'], g['keeper_id']) for g in groups] == [(sorted([a, b, c]), b)]
+
+
+def _set_hashes(mid, phash, dhash, ahash, width=100):
+    dupes_db.store_results([(mid, [(phash, dhash, ahash)], width, 100, 100,
+                             'image')], [], ALGO_VER)
+
+
+def test_a_phash_match_that_no_other_fingerprint_backs_is_dropped(app, admin):
+    """Live case: two unrelated pictures 12 pHash bits apart (Loose) while
+    dHash and aHash, 26 and 29 bits apart, saw nothing alike."""
+    uid = admin[0]
+    a = _add_media(uid, 'a', _gradient())
+    b = _add_media(uid, 'b', _checkers())
+    _run_scan(uid)
+    _set_hashes(a, 0, 0, 0, width=200)
+    _set_hashes(b, _bits(12), _bits(26), _bits(29))
+    loose = dupes.normalize_params({'threshold': '12'})
+    assert dupes.find_groups(loose)['groups'] == []
+
+    # A copy whose dHash drifted a little past the threshold still counts.
+    _set_hashes(b, _bits(12), _bits(19), _bits(29))
+    assert [g['ids'] for g in dupes.find_groups(loose)['groups']] == [sorted([a, b])]
+
+
+def test_a_photo_taken_from_a_video_is_not_its_duplicate(app, admin):
+    """A frame grab matches one frame of its clip almost exactly. Grouped,
+    the photo (more pixels) was the keeper and resolving quarantined the
+    video."""
+    uid = admin[0]
+    video = _add_media(uid, 'video', _gradient())
+    photo = _add_media(uid, 'photo', _checkers())
+    _run_scan(uid)
+    _set_frames(video, CLIP, 'video', 1280, 720, 3_600_000)
+    _set_frames(photo, [CLIP[1] ^ 1], 'image', 1334, 750, 380_000)
+    assert dupes.find_groups(dupes.normalize_params({}))['groups'] == []
+
+
+def test_a_short_clip_never_puts_the_longer_video_in_quarantine(app, admin):
+    """The short clip is sharper and bigger, which used to make it the
+    keeper — and the full video the duplicate."""
+    uid = admin[0]
+    full = _add_media(uid, 'full', _gradient())
+    cut = _add_media(uid, 'cut', _checkers())
+    _run_scan(uid)
+    _set_frames(full, CLIP, 'video', 640, 360, 2_000_000)
+    _set_frames(cut, CLIP[1:3], 'video', 1920, 1080, 9_000_000)
+    group = dupes.find_groups(dupes.normalize_params({'threshold': '5'}))['groups'][0]
+    by_id = {it['id']: it for it in group['items']}
+    assert group['keeper_id'] == full
+    assert by_id[cut]['subset'] and not by_id[full]['subset']
+    assert group['wasted'] == 9_000_000
+
+
+def test_a_gif_from_a_video_groups_with_the_video_kept(app, admin):
+    uid = admin[0]
+    video = _add_media(uid, 'video', _gradient())
+    gif = _add_media(uid, 'gif', _checkers())
+    _run_scan(uid)
+    _set_frames(video, CLIP, 'video', 640, 360, 2_000_000)
+    _set_frames(gif, [CLIP[1] ^ 1], 'gif', 800, 800, 5_000_000)
+    group = dupes.find_groups(dupes.normalize_params({}))['groups'][0]
+    by_id = {it['id']: it for it in group['items']}
+    assert group['ids'] == sorted([video, gif])
+    assert group['keeper_id'] == video
+    assert by_id[gif]['subset'] and not by_id[video]['subset']
 
 
 def test_dismissed_pair_disappears_from_the_grouping(app, admin):

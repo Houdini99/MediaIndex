@@ -130,6 +130,7 @@ class FakeIndex:
         self.login_raises = None
         self.login_requests = []
         self.stored_logins = []
+        self.filepath = None          # the stored name an upload reports
 
     def blocked(self):
         return self.cooldown
@@ -164,7 +165,9 @@ class FakeIndex:
         self.uploads.append({'filename': filename, 'tags': tags,
                              'uploaded_for': uploaded_for, 'private': private,
                              'source': source})
-        return _Result(self.status)
+        result = _Result(self.status)
+        result.filepath = self.filepath
+        return result
 
 
 class _Result:
@@ -174,6 +177,7 @@ class _Result:
         self.filehash = 'a' * 64
         self.duplicate = None
         self.retryable = False
+        self.filepath = None     # an index that does not name the file
 
 
 class FakeUser:
@@ -348,6 +352,23 @@ def test_caption_tags_are_merged_with_the_base_tags(bot, ctx):
     assert upload['tags'] == 'cats,funny,telegram'
     assert upload['uploaded_for'] == 'alice'
     assert upload['private'] is False
+
+
+def test_the_reply_links_the_name_the_index_stored(bot, ctx):
+    """The index keeps the uploaded name (numbered when taken), so the
+    link is built from the name it reports — encoded, then HTML-escaped."""
+    bot.index.filepath = 'Holiday #3 & co (2).jpg'
+    msg = photo_message(caption='cats')
+    run(bot.on_media(FakeUpdate(msg), ctx))
+    reply = msg.replies[-1]
+    assert f"{config.INDEX_PUBLIC_URL}/media/Holiday%20%233%20%26%20co%20%282%29.jpg" \
+        in reply
+
+
+def test_an_index_that_names_nothing_gets_the_hash_link(bot, ctx):
+    msg = photo_message(caption='cats')
+    run(bot.on_media(FakeUpdate(msg), ctx))
+    assert f"{config.INDEX_PUBLIC_URL}/media/{'a' * 64}.jpg" in msg.replies[-1]
 
 
 def test_prose_does_not_count_as_tags(bot, ctx, store):

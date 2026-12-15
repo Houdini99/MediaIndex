@@ -1207,9 +1207,13 @@ class IndexBot:
         shown = html.escape(parsing.format_tag_list(tag_str), quote=False)
         owner = html.escape(owner or '', quote=False)
         if result.status == 'ok':
+            # The index names the file after the upload; one from before
+            # stored names were kept does not say, and used the hash.
             suffix = '.enc' if private else ''
-            url = (f"{config.INDEX_PUBLIC_URL}/media/"
-                   f"{result.filehash}.{item.ext}{suffix}")
+            stored = (result.filepath
+                      or f"{result.filehash}.{item.ext}{suffix}")
+            url = html.escape(parsing.media_link(config.INDEX_PUBLIC_URL,
+                                                 stored))
             lock = '🔒 ' if private else ''
             await self._reply(
                 message,

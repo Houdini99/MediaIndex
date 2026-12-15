@@ -48,6 +48,15 @@ def file_ext(filename, fallback=''):
     return name.rsplit('.', 1)[-1].lower() if '.' in name else fallback
 
 
+def media_link(base_url, name):
+    """The index URL of a stored media file.
+
+    Stored names are the uploader's own, so they hold spaces, `#`, `?`,
+    `%`, brackets and any Unicode; unencoded, a `#` cuts the link short and
+    a `)` ends a Markdown link early."""
+    return f"{base_url}/media/{urllib.parse.quote(name, safe='')}"
+
+
 def extract_urls(text):
     """http(s) URLs in a message, tolerating Discord's <no-embed> wrapping
     and trailing punctuation. Download links that only ever worked for

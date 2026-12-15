@@ -38,6 +38,7 @@ from .processing import allowed_ext, save_stream_hashed
 from .tagging import tag_list
 from .crypto import ENC_SUFFIX, iter_decrypted, plaintext_size, strip_enc
 from .ingest import ingest_file, set_media_privacy
+from .naming import media_version
 from ..auth.db import (
     check_app_password,
     get_user_enc_key,
@@ -122,15 +123,33 @@ def _owner_uid(uid, username, uploaded_for):
     return uid
 
 
-def _store_upload(f, tags, uid, is_private):
+def _upload_name(f, name=None):
+    """The name an uploaded file is stored under: `name` when the client
+    sent one as a form field, else the multipart filename.
+
+    The form field exists for the bots. aiohttp percent-encodes the
+    multipart filename (`My clip.mp4` arrives as `My%20clip.mp4`), and
+    there is no telling that apart from a name with a real `%20` in it; a
+    plain form field carries any UTF-8 text unchanged. Browsers send the
+    filename as UTF-8 and Werkzeug undoes their few escapes, so the web
+    form needs no field. Backslashes count as path separators: a few old
+    clients send the whole Windows path.
+    """
+    if not (name or '').strip():
+        name = f.filename or ''
+    return name.replace('\\', '/').rsplit('/', 1)[-1]
+
+
+def _store_upload(f, tags, uid, is_private, name=None):
     """Run one uploaded file through the ingest pipeline.
 
     Returns (status, filehash) with status 'ok' | 'duplicate' | 'error';
     'error' means the extension is not allowed and nothing was written.
-    Files are stored as <sha256>.<ext>, so only the extension has to be
-    filesystem-safe — non-ASCII original names are fine.
+    The file keeps the name it was uploaded with (see _upload_name and
+    naming.claim_name, which makes any name safe to store).
     """
-    ext = os.path.splitext(os.path.basename(f.filename or ''))[1].lstrip('.').lower()
+    name = _upload_name(f, name)
+    ext = os.path.splitext(name)[1].lstrip('.').lower()
     if not ext or not allowed_ext(ext):
         return 'error', None
     with tempfile.NamedTemporaryFile(dir=Config.UPLOAD_FOLDER, delete=False,
@@ -143,7 +162,8 @@ def _store_upload(f, tags, uid, is_private):
         # partial temp file behind in UPLOAD_FOLDER for the orphan cleanup.
         os.remove(tmp)
         raise
-    return ingest_file(tmp, ext, tags, uid, is_private, filehash=fh)
+    return ingest_file(tmp, ext, tags, uid, is_private, filehash=fh,
+                       original_name=name)
 
 
 #: One flash per _store_upload() status that occurred: (status, prefix,
@@ -210,7 +230,7 @@ def tags():
 
 
 # ── File serving ──────────────────────────────────────────────────────────
-def _authorize_file(fname):
+def _authorize_file(fname, kind):
     """Authorize access to a stored media/thumb file, failing CLOSED.
 
     Access is granted only when `fname` belongs to a known media row that is
@@ -219,15 +239,16 @@ def _authorize_file(fname):
     on disk mid-encrypt/decrypt before its row points at the '.enc' name. This
     is why the check must not fail open: those unindexed plaintext artifacts
     must never be served just because no row currently claims their name.
-    Returns the owner's user id.
+    `kind` ('media' or 'thumb') says which folder the name is looked up
+    for. Returns (owner's user id, filehash).
     """
-    row = get_privacy_for_file(fname)
+    row = get_privacy_for_file(fname, kind)
     if not row:
         abort(404)
-    owner_uid, is_private = row[0], row[1]
+    owner_uid, is_private, filehash = row[0], row[1], row[2]
     if is_private and owner_uid != g.user['id']:
         abort(404)
-    return owner_uid
+    return owner_uid, filehash
 
 
 def _serve_encrypted(folder, fname, owner_uid):
@@ -280,7 +301,7 @@ def _serve_encrypted(folder, fname, owner_uid):
 @media_bp.route('/thumbs/<fname>')
 @login_required
 def serve_thumb(fname):
-    owner_uid = _authorize_file(fname)
+    owner_uid, _ = _authorize_file(fname, 'thumb')
     if fname.endswith(ENC_SUFFIX):
         return _serve_encrypted(Config.THUMB_FOLDER, fname, owner_uid)
     return send_from_directory(Config.THUMB_FOLDER, fname)
@@ -289,10 +310,22 @@ def serve_thumb(fname):
 @media_bp.route('/media/<fname>')
 @login_required
 def serve_media(fname):
-    owner_uid = _authorize_file(fname)
+    owner_uid, filehash = _authorize_file(fname, 'media')
+    # Cached for good only when the URL names these very bytes (see
+    # app.IMMUTABLE_ENDPOINTS); media_url() builds such URLs.
+    g.immutable_media = bool(filehash) and \
+        request.args.get('v') == media_version(filehash)
     if fname.endswith(ENC_SUFFIX):
         return _serve_encrypted(Config.UPLOAD_FOLDER, fname, owner_uid)
     return send_from_directory(Config.UPLOAD_FOLDER, fname)
+
+
+def media_url(filepath, filehash):
+    """`/media/<name>?v=<hash prefix>` for a media row: the URL every page
+    of the app links media by, so the browser may cache it for good."""
+    args = {'v': media_version(filehash)} if filehash else {}
+    return url_for('media.serve_media', fname=os.path.basename(filepath),
+                   **args)
 
 
 # ── Mutations ─────────────────────────────────────────────────────────────
@@ -433,7 +466,7 @@ def media_meta(media_id):
         orig_name = strip_enc(fp_base)
         return jsonify({
             'id': m['id'],
-            'filepath': url_for('media.serve_media', fname=fp_base),
+            'filepath': media_url(fp_base, m['filehash']),
             'download_name': orig_name,
             'thumb': url_for('media.serve_thumb',
                              fname=os.path.basename(m['thumb'])),
@@ -529,6 +562,7 @@ def api_feed():
         {
             'id': m['id'],
             'filepath': os.path.basename(m['filepath']),
+            'url': media_url(m['filepath'], m['filehash']),
             'download_name': strip_enc(os.path.basename(m['filepath'])),
             'thumb': os.path.basename(m['thumb']),
             'tags': m['tags'] or '',
@@ -614,9 +648,14 @@ def api_upload():
     them per file, and `uploaded_for` for delegated attribution (honored
     only for DELEGATED_UPLOADERS accounts, same rule as the web form).
 
+    `filename_<i>` (or `filename`, for a request with one file) is the
+    name to store the file under, when the multipart filename cannot carry
+    it faithfully (see _upload_name).
+
     Each result carries `status` ('ok' | 'duplicate' | 'error'), the
-    content hash, and — for a duplicate — `duplicate_of`, describing the
-    item already holding that hash.
+    content hash, for a new item `filepath` (its stored name, which
+    `/media/<filepath>` serves), and — for a duplicate — `duplicate_of`,
+    describing the item already holding that hash.
 
     `source` / `source_<i>` name the link a file was fetched from (see
     _source_arg); the stored item remembers it, whether it was new or a
@@ -652,11 +691,16 @@ def api_upload():
                 'detail': f"no index user named {delegate!r} to own this "
                           f"private item"})
             continue
+        name = request.form.get(f'filename_{i}') or (
+            request.form.get('filename') if len(files) == 1 else None)
         status, fh = _store_upload(f, request.form.get(f'tags_{i}', tags),
-                                   uid, is_private)
-        entry = {'filename': f.filename or '', 'status': status,
+                                   uid, is_private, name=name)
+        entry = {'filename': _upload_name(f, name), 'status': status,
                  'filehash': fh}
-        if status == 'error':
+        if status == 'ok':
+            row = get_media_by_hash(fh)
+            entry['filepath'] = os.path.basename(row[1]) if row else None
+        elif status == 'error':
             entry['detail'] = 'unsupported file type'
         elif status == 'duplicate':
             entry['duplicate_of'] = _duplicate_of(fh)

@@ -19,7 +19,7 @@ and checking a deployment. To install or update, see
 | Where | What |
 |---|---|
 | `pg_data` volume | the database: users, media records, tags, keys for private media, site logins |
-| `media_files/` | the media files, named after their SHA-256 hash; private ones end in `.enc` |
+| `media_files/` | the media files, under the name they were uploaded with (files indexed by older versions are named after their SHA-256 hash); private ones end in `.enc` |
 | `thumbnails/` | thumbnails, and `thumbnails/staging/` for WebDAV inbox previews |
 | `staging/` | the WebDAV inboxes, one folder per user |
 | `backups/postgres/` | the daily database dumps |

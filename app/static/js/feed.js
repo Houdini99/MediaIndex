@@ -137,6 +137,10 @@ function buildSlide(m) {
         ? `<span class="feed-type private" title="Only visible to you">private</span>`
         : '';
     const dlName = m.download_name || m.filepath;
+    // Stored names are the uploader's own (`Holiday #3 (50%).jpg`): a `#`,
+    // `?` or `%` in a raw path would cut or garble the URL, so encode.
+    // `url` pins the bytes (`?v=…`), which lets the browser cache them.
+    const mediaUrl = m.url || '/media/' + encodeURIComponent(m.filepath);
     // Only the owner (or an admin) can actually delete — the server refuses
     // anyone else. Offering the button regardless meant the refusal looked
     // exactly like a success.
@@ -149,7 +153,7 @@ function buildSlide(m) {
         ${privateBadge}
       </div>
       <div class="feed-actions">
-        <a class="feed-btn" href="/media/${esc(m.filepath)}" download="${esc(dlName)}" title="Download">↓</a>
+        <a class="feed-btn" href="${esc(mediaUrl)}" download="${esc(dlName)}" title="Download">↓</a>
         ${deleteBtn}
       </div>
       <div class="feed-overlay">
@@ -163,7 +167,7 @@ function buildSlide(m) {
 
     const mediaEl = document.createElement(isVideo ? 'video' : 'img');
     mediaEl.className = 'feed-media';
-    mediaEl.dataset.src = '/media/' + m.filepath;
+    mediaEl.dataset.src = mediaUrl;
     // Positioning and object-fit live in `.feed-media` only; setting them
     // here too would start an `!important` fight with the stylesheet.
     if (isVideo) {
@@ -208,7 +212,7 @@ function buildSlide(m) {
         ph.className = 'feed-placeholder';
         ph.alt = '';
         ph.decoding = 'async';
-        ph.dataset.src = '/thumbs/' + m.thumb;
+        ph.dataset.src = '/thumbs/' + encodeURIComponent(m.thumb);
         slide.insertBefore(ph, slide.firstChild);
     }
 

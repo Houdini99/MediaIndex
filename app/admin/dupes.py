@@ -51,7 +51,7 @@ from ..media.phash import (
     DEFAULT_VIDEO_FRAMES,
     hash_image_file,
     hash_video_frames,
-    seq_distance,
+    seq_directed,
     similarity_pct,
 )
 from ..media.tagging import tag_list, tag_str
@@ -110,6 +110,19 @@ ALGOS = ('phash', 'dhash', 'ahash', 'strict')
 TYPES = ('image', 'gif', 'video')
 MAX_THRESHOLD = 16
 DEFAULT_THRESHOLD = 8
+
+# A match on the chosen fingerprint also needs a second fingerprint within
+# the threshold plus this many bits. Real copies are close on every
+# fingerprint; two unrelated pictures with a similar layout can share a pHash
+# by chance (12 bits apart) while their dHash and aHash look unrelated (26
+# and 29). On the live library this dropped 25 of 534 Loose matches, none of
+# them copies, and no video match. 'strict' already asks both for the full
+# threshold.
+CONFIRM_MARGIN = 8
+# chosen fingerprint -> (the one asked for the second opinion, its margin);
+# indexes into the (phash, dhash, ahash) frame tuple.
+_SECOND_OPINION = {'phash': (1, CONFIRM_MARGIN), 'dhash': (0, CONFIRM_MARGIN),
+                   'ahash': (0, CONFIRM_MARGIN), 'strict': (1, 0)}
 
 # The sensitivity choices the page offers, as (label, max distance in bits).
 PRESETS = (
@@ -633,7 +646,7 @@ def suggest_keeper(items):
     ))
 
 
-def keeper_groups(ids, neighbours, items):
+def keeper_groups(ids, neighbours, items, parts=None):
     """Split one connected cluster into groups built around a keeper.
 
     Matching is not transitive: A can look like B and B like C while A and
@@ -643,11 +656,18 @@ def keeper_groups(ids, neighbours, items):
     each group is the best copy of what is left plus the items that match
     *it* directly; the rest of the cluster is grouped again on its own.
 
+    `parts` maps an item to the longer items it is only a part of (a short
+    clip inside a longer video). Such an item is never the keeper while one
+    of those is left: it may have more pixels, but keeping it would put the
+    whole video in quarantine.
+
     Yields (member_ids, keeper_id).
     """
+    parts = parts or {}
     remaining = set(ids)
     while len(remaining) >= 2:
-        keeper = suggest_keeper([items[m] for m in remaining])['id']
+        whole = [m for m in remaining if not parts.get(m, set()) & remaining]
+        keeper = suggest_keeper([items[m] for m in whole or remaining])['id']
         members = {keeper} | (neighbours.get(keeper, set()) & remaining)
         if len(members) < 2:
             remaining.discard(keeper)
@@ -706,10 +726,11 @@ def _compute_groups(params, dismissed, quarantined):
 
     # Quarantined items are already resolved — keep them out of the grid so
     # a group does not reappear the moment it is dealt with.
+    ftype = {mid: meta[mid][5] or 'image' for mid in meta}
     keep = {mid for mid in meta
             if mid not in quarantined
             and mid in media_rows
-            and (meta[mid][5] or 'image') in params['types']}
+            and ftype[mid] in params['types']}
     frames = [f for f in frames if f[0] in keep]
 
     pairs, truncated = _candidate_pairs(frames, params['algo'], threshold)
@@ -721,25 +742,46 @@ def _compute_groups(params, dismissed, quarantined):
     # Which hash the sequence distance is measured on (index into the frame
     # tuple); 'strict' reports on pHash, having already required both.
     hash_idx = {'dhash': 1, 'ahash': 2}.get(params['algo'], 0)
+    second_idx, margin = _SECOND_OPINION[params['algo']]
 
-    # (a, b) -> (distance it matched at, matched only as a subset)
+    # (a, b) -> (distance it matched at, the id that is only a part of the
+    # other, or None for a full match)
     scored = {}
+    parts = {}      # id -> the longer items it is a part of
     neighbours = {}
     uf = _UnionFind()
     for a, b in pairs:
         if (a, b) in dismissed:
             continue
+        # A photo is never a copy of a video. A frame grab matches one of
+        # the clip's frames closely, but neither can stand in for the other.
+        if {ftype[a], ftype[b]} == {'image', 'video'}:
+            continue
         seq_a = [f[hash_idx] for f in by_media.get(a, ())]
         seq_b = [f[hash_idx] for f in by_media.get(b, ())]
-        d_sym, d_contain = seq_distance(seq_a, seq_b)
+        a_in_b, b_in_a = seq_directed(seq_a, seq_b)
+        d_sym = (a_in_b + b_in_a) / 2
         if d_sym <= threshold:
-            scored[(a, b)] = (d_sym, False)
-        elif d_contain <= threshold:
-            # One is a segment of the other (or an image is a frame of a
-            # video): the overall distance is large, the overlap is not.
-            scored[(a, b)] = (d_contain, True)
+            distance, part = d_sym, None
+        elif min(a_in_b, b_in_a) <= threshold:
+            # One is a segment of the other (a short clip, or a GIF, inside
+            # a longer video): the overall distance is large, the overlap is
+            # not.
+            distance = min(a_in_b, b_in_a)
+            part = a if a_in_b < b_in_a else b
         else:
             continue
+        # Second opinion, measured the same way (whole, or part-in-whole).
+        a_in_b, b_in_a = seq_directed(
+            [f[second_idx] for f in by_media.get(a, ())],
+            [f[second_idx] for f in by_media.get(b, ())])
+        second = ((a_in_b + b_in_a) / 2 if part is None
+                  else a_in_b if part == a else b_in_a)
+        if second > threshold + margin:
+            continue
+        scored[(a, b)] = (distance, part)
+        if part is not None:
+            parts.setdefault(part, set()).add(b if part == a else a)
         neighbours.setdefault(a, set()).add(b)
         neighbours.setdefault(b, set()).add(a)
         uf.union(a, b)
@@ -752,7 +794,7 @@ def _compute_groups(params, dismissed, quarantined):
 
     groups = []
     for ids in clusters.values():
-        for members, keeper_id in keeper_groups(ids, neighbours, items_by_id):
+        for members, keeper_id in keeper_groups(ids, neighbours, items_by_id, parts):
             if len(members) < params['min_group']:
                 continue
             items = [items_by_id[m] for m in members]
@@ -794,9 +836,9 @@ def _group(items, keeper_id, scored, uploaders):
             it['similarity'], it['subset'] = 100.0, False
             continue
         pair = (min(keeper_id, it['id']), max(keeper_id, it['id']))
-        distance, subset = scored[pair]
+        distance, part = scored[pair]
         it['similarity'] = similarity_pct(distance)
-        it['subset'] = subset
+        it['subset'] = part == it['id']
         worst = max(worst, distance)
     ids = [it['id'] for it in items]
     wasted = sum(it['bytes'] or 0 for it in items if it['id'] != keeper_id)

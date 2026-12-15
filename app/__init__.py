@@ -102,15 +102,24 @@ def create_app():
     return app
 
 
-#: Endpoints serving content-addressed, immutable bytes: the stored name is
-#: `<sha256>.<ext>` (plus `.enc` when private), so a given URL can only ever
-#: return the same bytes. Editing tags or flipping privacy does not mutate a
-#: file — a privacy flip renames it, which changes the URL.
+#: Endpoints serving immutable bytes. A thumbnail is `<sha256>.png` (plus
+#: `.enc` when private; a replacement gets a new `.vN` name), so its URL can
+#: only ever return the same bytes. A media file keeps its uploader's name,
+#: which a later upload may take over once the item is deleted, so a
+#: `/media/` response is immutable only when the URL pins the content with
+#: `?v=<hash prefix>` (naming.media_version) — serve_media decides, and
+#: flags it in `g.immutable_media`. Editing tags or flipping privacy does
+#: not mutate a file — a privacy flip renames it, which changes the URL.
 #:
 #: Deliberately excludes the staging endpoints (`media.staging_thumb`,
 #: `media.staging_file`): those are keyed by row id, not content hash, and a
 #: WebDAV client overwriting a queued file reuses the same id.
 IMMUTABLE_ENDPOINTS = frozenset({'media.serve_media', 'media.serve_thumb'})
+
+#: A `/media/` response whose URL does not pin the content (a link a bot
+#: posted, an old bookmark): kept, but checked with the server before each
+#: reuse — a 304 for a public file, which carries an ETag.
+REVALIDATE_CACHE = 'private, no-cache'
 
 #: One year, the maximum worth expressing. `private` keeps these out of any
 #: shared cache, which matters because the same routes serve other users'
@@ -132,9 +141,14 @@ def _apply_cache_policy(response):
     set by Flask wherever the session is touched, so a cached response cannot
     leak across accounts.
     """
-    from flask import request
+    from flask import g, request
     if (request.endpoint in IMMUTABLE_ENDPOINTS
             and response.status_code in (200, 206)):
+        if (request.endpoint == 'media.serve_media'
+                and not g.get('immutable_media')):
+            response.headers['Cache-Control'] = REVALIDATE_CACHE
+            response.headers.pop('Pragma', None)
+            return
         response.headers['Cache-Control'] = IMMUTABLE_CACHE
         # Werkzeug's send_file sets `no-cache` when no max_age is given.
         response.headers.pop('Pragma', None)

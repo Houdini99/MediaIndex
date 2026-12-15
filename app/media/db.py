@@ -3,8 +3,10 @@
 Routes never embed SQL — they call the functions in this module.
 
 Media rows store bare basenames for `filepath` and `thumb` (e.g.
-`<sha256>.<ext>` / `<sha256>.png`, plus `.enc` for private files); the
+`Holiday 2024.jpg` / `<sha256>.png`, plus `.enc` for private files); the
 actual directories come from Config.UPLOAD_FOLDER / Config.THUMB_FOLDER.
+A media file keeps its uploader's name (see naming.py); items indexed
+before that are called `<sha256>.<ext>`.
 
 PostgreSQL-only: schema-qualified names (media.media, users.users), real
 booleans, timestamptz values. ILIKE everywhere user text is matched, so
@@ -219,18 +221,38 @@ def get_media_by_id(mid, viewer_id=None):
         return cur.fetchone()
 
 
-def get_privacy_for_file(fname):
-    """Return (uploaded_by, is_private) for the media row whose stored
-    filepath or thumb matches `fname`, or None if no such row exists.
+def get_privacy_for_file(fname, kind=None):
+    """Return (uploaded_by, is_private, filehash) for the media row whose
+    stored filepath or thumb matches `fname`, or None if no such row exists.
     Used by the file-serving routes to block direct access to private media.
+
+    `kind` narrows the match to one folder's names: 'media' (filepath) or
+    'thumb'. The serving routes always pass it. Media files keep their
+    uploader's name, so one can be called exactly what another item's
+    thumbnail is called (`<sha256>.png`); matched on both columns, the
+    request for one would be authorised against the other's row.
     """
     if not fname:
         return None
+    where = {'media': 'filepath = %s', 'thumb': 'thumb = %s',
+             None: 'filepath = %s OR thumb = %s'}[kind]
+    params = (fname,) if kind else (fname, fname)
     with db_conn() as conn:
         return conn.execute(
-            "SELECT uploaded_by, is_private FROM media.media "
-            "WHERE filepath = %s OR thumb = %s LIMIT 1",
-            (fname, fname)).fetchone()
+            "SELECT uploaded_by, is_private, filehash FROM media.media "
+            f"WHERE {where} LIMIT 1", params).fetchone()
+
+
+def filepath_taken(names):
+    """Whether any media row's stored filepath is one of `names` — used by
+    naming.claim_name so a row whose file went missing keeps its name."""
+    names = [n for n in names if n]
+    if not names:
+        return False
+    with db_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM media.media WHERE filepath = ANY(%s) LIMIT 1",
+            (names,)).fetchone() is not None
 
 
 def get_media_privacy_state(mid):

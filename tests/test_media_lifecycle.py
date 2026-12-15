@@ -323,8 +323,11 @@ def test_upload_is_hashed_in_one_pass(client, logged_in, monkeypatch):
     data = _png_bytes('maroon')
     resp = _upload(client, data)
     assert 'Successful'.encode() in resp.data
-    _, fp, _ = get_all_media_paths()[0]
-    assert fp.startswith(hashlib.sha256(data).hexdigest() + '.')
+    with db_conn() as conn:
+        fp, fh = conn.execute(
+            "SELECT filepath, filehash FROM media.media").fetchone()
+    assert fh == hashlib.sha256(data).hexdigest()
+    assert fp == 'pic.png'
 
 
 def test_save_stream_hashed_round_trips(tmp_path):

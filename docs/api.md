@@ -90,6 +90,7 @@ Multipart form fields:
 | `private` | `1`, `on` or `true` to store every file as private |
 | `tags_<i>`, `private_<i>` | Override `tags` / `private` for the file at position `i` (from 0) |
 | `uploaded_for` | Username to file the upload under. Only honoured for accounts in `DELEGATED_UPLOADERS`; others always upload as themselves. |
+| `filename`, `filename_<i>` | The name to store the file under, if the multipart filename can't carry it as it is. Some HTTP clients, aiohttp among them, percent-encode that filename, so `My clip.mp4` would arrive as `My%20clip.mp4`. `filename` applies only to a request with one file. |
 | `source`, `source_<i>` | The link a file was fetched from, as a bot's source id (`mega:<folder>/<file>`, `bunkr:<slug>`), for `POST /api/sources/known`. Recorded for a new file and for a duplicate. Only honoured for accounts in `DELEGATED_UPLOADERS`, and never a full URL. |
 
 The answer lists one result per file:
@@ -98,16 +99,21 @@ The answer lists one result per file:
 {
   "uploaded_by": "alice",
   "results": [
-    {"filename": "cat.jpg", "status": "ok", "filehash": "<sha256>"},
+    {"filename": "cat.jpg", "status": "ok", "filehash": "<sha256>",
+     "filepath": "cat (2).jpg"},
     {"filename": "dog.jpg", "status": "duplicate", "filehash": "<sha256>",
-     "duplicate_of": {"id": 42, "is_private": false, "filepath": "<sha256>.jpg",
-                      "download_name": "<sha256>.jpg", "tags": "dog,park",
+     "duplicate_of": {"id": 42, "is_private": false, "filepath": "dog.jpg",
+                      "download_name": "dog.jpg", "tags": "dog,park",
                       "uploaded_by": "bob"}},
     {"filename": "notes.txt", "status": "error", "filehash": null,
      "detail": "unsupported file type"}
   ]
 }
 ```
+
+`filepath` is the name a new file was stored under, served at
+`/media/<filepath>` (URL-encode it). It is the uploaded name, cleaned, and
+numbered if the name was taken. A private file's name ends in `.enc`.
 
 When the duplicate is someone's private item, `duplicate_of` only contains
 its `id` and `"is_private": true`. A private upload for a `uploaded_for`

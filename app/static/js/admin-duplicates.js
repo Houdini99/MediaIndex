@@ -6,6 +6,7 @@
  *     started it (and may be running in the other gunicorn worker);
  *   - the result grid, fetched from /admin/duplicates/groups whenever the
  *     match settings change, so re-grouping never costs a page reload;
+ *   - a Compare overlay per group with every copy side by side;
  *   - resolving and dismissing in place, each with an Undo, and the
  *     quarantine / dismissed / failures panels refreshed from
  *     /admin/duplicates/panels afterwards.
@@ -240,9 +241,18 @@ document.addEventListener('DOMContentLoaded', () => {
         head.appendChild(badges);
         card.appendChild(head);
 
+        const row = el('div', 'dupe-row');
         const items = el('div', 'dupe-items');
         group.items.forEach(item => items.appendChild(itemTile(group, item, bests)));
-        card.appendChild(items);
+        row.appendChild(items);
+        const compare = el('button', 'dupe-compare-btn');
+        compare.type = 'button';
+        compare.title = 'Open every copy side by side';
+        compare.appendChild(el('span', 'dupe-compare-icon', '◫'));
+        compare.appendChild(el('span', 'dupe-compare-label', 'Compare'));
+        compare.appendChild(el('span', 'dupe-compare-sub', `${group.size} side by side`));
+        row.appendChild(compare);
+        card.appendChild(row);
 
         const actions = el('div', 'dupe-group-actions');
         const resolve = el('button', 'btn btn-primary btn-sm');
@@ -260,18 +270,256 @@ document.addEventListener('DOMContentLoaded', () => {
             return chosen ? parseInt(chosen.value, 10) : group.keeper_id;
         }
         function labelResolve() {
-            const others = group.ids.length - 1;
-            resolve.textContent = `Keep #${keeperId()} · quarantine ${others} other${others === 1 ? '' : 's'}`;
+            resolve.textContent = resolveLabel(group, keeperId());
             card.querySelectorAll('.dupe-item').forEach(tile => {
                 tile.classList.toggle('keeper', parseInt(tile.dataset.id, 10) === keeperId());
             });
+        }
+        function setKeeper(id) {
+            const radio = card.querySelector(`.dupe-keep[value="${id}"]`);
+            if (radio) radio.checked = true;
+            labelResolve();
         }
         items.addEventListener('change', labelResolve);
         labelResolve();
 
         resolve.addEventListener('click', () => resolveGroup(card, group, keeperId(), status, [resolve, dismiss]));
         dismiss.addEventListener('click', () => dismissGroup(card, group, status, [resolve, dismiss]));
+        compare.addEventListener('click', () => openCompare(group, bests, {
+            keeperId, setKeeper, resolve, dismiss, opener: compare,
+        }));
         return card;
+    }
+
+    function resolveLabel(group, keepId) {
+        const others = group.ids.length - 1;
+        return `Keep #${keepId} · quarantine ${others} other${others === 1 ? '' : 's'}`;
+    }
+
+    // ── compare view ──────────────────────────────────────────────────────
+    /* Every copy of one group at full quality, side by side, in an overlay.
+     * "Fit" shows each file whole; "Full size" draws them all at the width of
+     * the largest copy and scrolls them together, so the same spot of every
+     * copy is on screen and a lower resolution shows as softer detail. The
+     * keeper picked here is the card's keeper radio, so the overlay's own
+     * Keep / Not duplicates buttons simply press the card's. */
+    let closeCompare = null;
+
+    function openCompare(group, bests, card) {
+        if (closeCompare) closeCompare();
+        const maxWidth = best(group.items, it => it.width || 0);
+
+        const overlay = el('div', 'dupe-compare');
+        overlay.setAttribute('role', 'dialog');
+        overlay.setAttribute('aria-modal', 'true');
+        overlay.setAttribute('aria-label', `Compare ${group.size} copies`);
+
+        const head = el('div', 'dupe-compare-head');
+        const title = el('div', 'dupe-compare-title');
+        title.appendChild(el('span', 'dupe-similarity', 'Compare'));
+        title.appendChild(el('span', 'dupe-group-sub', `${group.similarity}% alike · ${group.size} copies`));
+        head.appendChild(title);
+        const tools = el('div', 'dupe-compare-tools');
+        const zoomBtn = el('button', 'btn btn-ghost btn-sm', 'Full size');
+        zoomBtn.type = 'button';
+        zoomBtn.title = 'Show every copy at the size of the largest and scroll them together';
+        tools.appendChild(zoomBtn);
+        let playBtn = null;
+        if (group.items.some(it => it.ftype === 'video')) {
+            playBtn = el('button', 'btn btn-ghost btn-sm', '▶ Play all');
+            playBtn.type = 'button';
+            tools.appendChild(playBtn);
+        }
+        const closeBtn = el('button', 'btn btn-ghost btn-sm dupe-compare-close', '✕');
+        closeBtn.type = 'button';
+        closeBtn.title = 'Close (Esc)';
+        closeBtn.setAttribute('aria-label', 'Close');
+        tools.appendChild(closeBtn);
+        head.appendChild(tools);
+        overlay.appendChild(head);
+
+        const panes = el('div', 'dupe-compare-panes');
+        const boxes = [];
+        const videos = [];
+        group.items.forEach(item => {
+            const pane = el('div', 'dupe-compare-pane');
+            pane.dataset.id = item.id;
+
+            const box = el('div', 'dupe-compare-media loading');
+            let media;
+            if (item.ftype === 'video') {
+                media = el('video');
+                media.controls = true;
+                media.muted = true;
+                media.loop = true;
+                media.playsInline = true;
+                media.preload = 'metadata';
+                media.addEventListener('loadedmetadata', () => box.classList.remove('loading'));
+                media.addEventListener('play', syncPlayLabel);
+                media.addEventListener('pause', syncPlayLabel);
+                videos.push(media);
+            } else {
+                media = el('img');
+                media.alt = `#${item.id}`;
+                media.decoding = 'async';
+                media.addEventListener('load', () => box.classList.remove('loading'));
+                media.addEventListener('click', e => toggleZoom(box, e));
+            }
+            media.addEventListener('error', () => {
+                box.classList.remove('loading');
+                box.classList.add('failed');
+            });
+            media.src = item.media_url;
+            box.appendChild(media);
+            box.addEventListener('scroll', () => syncScroll(box));
+            boxes.push(box);
+            pane.appendChild(box);
+
+            const info = el('div', 'dupe-compare-info');
+            const line = el('div', 'dupe-item-head');
+            line.appendChild(el('span', 'dupe-id', `#${item.id}`));
+            line.appendChild(el('span', 'dupe-type', TYPE_LABEL[item.ftype] || item.ftype));
+            line.appendChild(item.suggested
+                ? el('span', 'dupe-match best', '★ best copy')
+                : el('span', 'dupe-match', `${item.similarity}% match`));
+            info.appendChild(line);
+            const dims = el('div', 'dupe-meta');
+            const pixels = (item.width || 0) * (item.height || 0);
+            dims.appendChild(el('span', pixels && pixels === bests.pixels ? 'dupe-top' : '',
+                (item.width && item.height) ? `${item.width}×${item.height}` : 'unknown size'));
+            dims.appendChild(document.createTextNode(' · '));
+            dims.appendChild(el('span', item.bytes && item.bytes === bests.bytes ? 'dupe-top' : '', item.size_h));
+            dims.appendChild(document.createTextNode(` · ${item.uploader} · ${(item.upload_date || '').slice(0, 10)}`));
+            info.appendChild(dims);
+            if (item.subset) info.appendChild(el('div', 'dupe-meta dupe-warn', 'part of a longer clip'));
+
+            const acts = el('div', 'dupe-compare-acts');
+            const keep = el('button', 'btn btn-ghost btn-sm dupe-compare-keep');
+            keep.type = 'button';
+            keep.addEventListener('click', () => {
+                card.setKeeper(item.id);
+                syncKeeper();
+            });
+            acts.appendChild(keep);
+            const open = el('a', 'dupe-link', 'Open ↗');
+            open.href = item.media_url;
+            open.target = '_blank';
+            open.rel = 'noopener';
+            acts.appendChild(open);
+            info.appendChild(acts);
+            pane.appendChild(info);
+            panes.appendChild(pane);
+        });
+        overlay.appendChild(panes);
+
+        const foot = el('div', 'dupe-compare-foot');
+        const resolve = el('button', 'btn btn-primary btn-sm');
+        resolve.type = 'button';
+        foot.appendChild(resolve);
+        const dismiss = el('button', 'btn btn-ghost btn-sm', 'Not duplicates');
+        dismiss.type = 'button';
+        foot.appendChild(dismiss);
+        overlay.appendChild(foot);
+
+        function syncKeeper() {
+            const keepId = card.keeperId();
+            resolve.textContent = resolveLabel(group, keepId);
+            panes.querySelectorAll('.dupe-compare-pane').forEach(pane => {
+                const isKeeper = parseInt(pane.dataset.id, 10) === keepId;
+                pane.classList.toggle('keeper', isKeeper);
+                const btn = pane.querySelector('.dupe-compare-keep');
+                btn.textContent = isKeeper ? '✓ Keeping this' : 'Keep this';
+                btn.setAttribute('aria-pressed', String(isKeeper));
+            });
+        }
+
+        function syncPlayLabel() {
+            if (!playBtn) return;
+            playBtn.textContent = videos.some(v => !v.paused) ? '❚❚ Pause all' : '▶ Play all';
+        }
+
+        /* Full size: every copy drawn at the largest copy's width. Clicking an
+         * image keeps the clicked spot under the pointer. */
+        function setZoom(on, anchor) {
+            overlay.classList.toggle('zoomed', on);
+            zoomBtn.textContent = on ? 'Fit' : 'Full size';
+            boxes.forEach(box => {
+                const media = box.firstChild;
+                media.style.width = on && maxWidth ? `${maxWidth}px` : '';
+            });
+            expected.clear();
+            if (on && anchor) {
+                const { box, fx, fy } = anchor;
+                box.scrollLeft = fx * box.scrollWidth - box.clientWidth / 2;
+                box.scrollTop = fy * box.scrollHeight - box.clientHeight / 2;
+                syncScroll(box);
+            }
+        }
+
+        function toggleZoom(box, event) {
+            if (overlay.classList.contains('zoomed')) return setZoom(false);
+            const rect = event.target.getBoundingClientRect();
+            setZoom(true, {
+                box,
+                fx: (event.clientX - rect.left) / rect.width,
+                fy: (event.clientY - rect.top) / rect.height,
+            });
+        }
+
+        /* The scroll event of a pane moved here arrives a frame later; it
+         * matches the position recorded for it and is not passed on again. */
+        const expected = new Map();
+        function syncScroll(source) {
+            if (!overlay.classList.contains('zoomed')) return;
+            const was = expected.get(source);
+            expected.delete(source);
+            if (was && Math.abs(source.scrollLeft - was.left) <= 1
+                && Math.abs(source.scrollTop - was.top) <= 1) return;
+            const fx = source.scrollLeft / Math.max(1, source.scrollWidth - source.clientWidth);
+            const fy = source.scrollTop / Math.max(1, source.scrollHeight - source.clientHeight);
+            boxes.forEach(box => {
+                if (box === source) return;
+                box.scrollLeft = fx * (box.scrollWidth - box.clientWidth);
+                box.scrollTop = fy * (box.scrollHeight - box.clientHeight);
+                expected.set(box, { left: box.scrollLeft, top: box.scrollTop });
+            });
+        }
+
+        function onKey(e) {
+            if (e.key === 'Escape') close();
+        }
+
+        function close() {
+            document.removeEventListener('keydown', onKey);
+            // A detached <video> keeps playing and downloading; stop it first.
+            videos.forEach(v => {
+                v.pause();
+                v.removeAttribute('src');
+                v.load();
+            });
+            overlay.remove();
+            document.body.classList.remove('dupe-compare-open');
+            closeCompare = null;
+            if (card.opener.isConnected) card.opener.focus();
+        }
+
+        zoomBtn.addEventListener('click', () => setZoom(!overlay.classList.contains('zoomed')));
+        if (playBtn) {
+            playBtn.addEventListener('click', () => {
+                if (videos.some(v => !v.paused)) videos.forEach(v => v.pause());
+                else videos.forEach(v => v.play().catch(() => {}));
+            });
+        }
+        closeBtn.addEventListener('click', close);
+        resolve.addEventListener('click', () => { close(); card.resolve.click(); });
+        dismiss.addEventListener('click', () => { close(); card.dismiss.click(); });
+        document.addEventListener('keydown', onKey);
+
+        syncKeeper();
+        document.body.appendChild(overlay);
+        document.body.classList.add('dupe-compare-open');
+        closeCompare = close;
+        closeBtn.focus();
     }
 
     /* Replace a handled card with a one-line summary and an Undo. */
@@ -352,6 +600,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function renderGroups(payload) {
+        if (closeCompare) closeCompare();   // its group may be gone from the new list
         groupsEl.innerHTML = '';
         const groups = payload.groups || [];
         page = payload.page || 1;

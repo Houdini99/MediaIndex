@@ -188,7 +188,9 @@ def test_duplicate_names_the_colliding_item(client, app):
     assert dup['is_private'] is False
     assert dup['uploaded_by'] == 'Bot'
     assert 'cats' in dup['tags'] and 'funny' in dup['tags']
-    assert dup['filepath'].startswith(result['filehash'])
+    # The item already indexed keeps the name it came with, not the new one.
+    assert dup['filepath'] == first.get_json()['results'][0]['filepath']
+    assert dup['filepath'] == 'pic.png'
     assert isinstance(dup['id'], int)
 
 
@@ -257,13 +259,13 @@ def test_an_upload_remembers_its_source(client, app):
     _account('Bot')
     resp = _post(client, _png_bytes('red'), headers=_basic('Bot'),
                  tags='cats', source='mega:AbCd1234/node0001')
-    fh = resp.get_json()['results'][0]['filehash']
+    stored = resp.get_json()['results'][0]['filepath']
     known = _known(client, ['mega:AbCd1234/node0001', 'mega:AbCd1234/other'])
     assert known.status_code == 200
     body = known.get_json()['known']
     assert set(body) == {'mega:AbCd1234/node0001'}
     entry = body['mega:AbCd1234/node0001']
-    assert entry['filepath'].startswith(fh) and 'cats' in entry['tags']
+    assert entry['filepath'] == stored and 'cats' in entry['tags']
     assert entry['uploaded_by'] == 'Bot'
 
 
@@ -350,9 +352,10 @@ def test_a_source_moves_to_the_newest_item(client, app):
     _post(client, _png_bytes('red'), headers=_basic('Bot'), source='bunkr:s')
     second = _post(client, _png_bytes('green'), headers=_basic('Bot'),
                    source='bunkr:s')
-    fh = second.get_json()['results'][0]['filehash']
+    # Both arrived as pic.png; the second one stored as `pic (2).png`.
     entry = _known(client, ['bunkr:s']).get_json()['known']['bunkr:s']
-    assert entry['filepath'].startswith(fh)
+    assert entry['filepath'] == second.get_json()['results'][0]['filepath']
+    assert entry['filepath'] == 'pic (2).png'
 
 
 def test_known_sources_is_for_delegated_accounts_only(client, app):

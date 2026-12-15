@@ -92,7 +92,7 @@ def _owner_key(thumb_name):
     """The owner's key for a private (`.enc`) thumbnail, else None."""
     if not thumb_name.endswith(ENC_SUFFIX):
         return None
-    row = get_privacy_for_file(thumb_name)
+    row = get_privacy_for_file(thumb_name, 'thumb')
     return get_user_enc_key(row[0]) if row else None
 
 

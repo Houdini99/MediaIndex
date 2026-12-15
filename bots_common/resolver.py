@@ -728,8 +728,8 @@ def _final_path(info, pattern):
 
 
 def _display_name(info, path):
-    """Human filename for the index (it stores files by hash but keeps
-    the original name for downloads): the video title, filesystem-safe."""
+    """Human filename for the index, which stores the file under it: the
+    video title, filesystem-safe."""
     ext = os.path.splitext(path)[1].lstrip('.')
     title = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '', info.get('title') or '')
     title = re.sub(r'\s+', ' ', title).strip()[:120].rstrip('. ')

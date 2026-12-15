@@ -6,6 +6,74 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.6.1] — 2026-12-15
+
+Uploaded files keep their original name instead of a hash, from every
+way in, and weird names are made safe without breaking links. The
+duplicate finder gets a **Compare** view, and it no longer offers a video
+for the quarantine because of a frame grab or a short clip of it.
+
+### Upgrading from 1.6.0
+
+- Rebuild the web image and both bot images with `./build.sh web discord
+  telegram`, and deploy the web app before the bots. A bot from 1.6.0
+  still works with the new web app, except that the Telegram bot's reply
+  links to a file name that no longer exists.
+- Nothing changes in the database or the settings, and no rescan is
+  needed. Files indexed before keep their hash names.
+
+### Added
+
+- Duplicate finder: a **Compare** button beside each group's tiles opens
+  every copy of the group side by side at full quality, so you no longer
+  open them one by one in new tabs. *Full size* shows them all at the
+  largest copy's width and scrolls them together, to compare detail on
+  the same spot; *Play all* starts the videos together. You can pick the
+  copy to keep and resolve or dismiss the group from there. See
+  [Duplicate finder](docs/admin.md#duplicate-finder).
+
+### Changed
+
+- Uploaded files keep their original name instead of being renamed to
+  their hash. This works the same for the upload page, WebDAV and both
+  bots, and the name is also what a download is saved as. A name that's
+  already taken gets a number, like `IMG_0001 (2).jpg`. Characters
+  Windows doesn't allow become `_`, control and text-direction characters
+  are removed, folder parts are dropped, and very long names are
+  shortened. Two uploads with the same name at the same moment never
+  overwrite each other. Files that are already indexed keep their hash
+  names. See [Upload](docs/using.md#upload).
+- The bots send the file name as its own form field, because their HTTP
+  library percent-encodes the multipart filename (`My clip.mp4` arrived
+  as `My%20clip.mp4`). `/api/upload` accepts `filename` / `filename_<i>`
+  and reports the stored name as `filepath`. The Telegram bot's reply
+  links that name, and the bots' links are now URL-encoded. See
+  [Upload API](docs/api.md#upload-api).
+- Media links in the app now carry `?v=<hash prefix>`. A name can be
+  reused after its item is deleted, so only such a link is cached by the
+  browser for a year. Other `/media/` links are checked with the server
+  each time. Thumbnails are still cached for a year.
+
+### Fixed
+
+- Duplicate finder: a photo taken from a video, such as a frame grab, was
+  grouped with the video as a duplicate. The photo usually has more
+  pixels, so it was the copy to keep, and resolving the group, or
+  **Resolve all**, moved the video to the quarantine. Photos are no longer
+  grouped with videos.
+- Duplicate finder: two pictures that look nothing alike could be offered
+  as an 81% match on *Loose*. Pictures with a similar layout can share a
+  pHash by chance, even though the other fingerprints see nothing alike. A
+  match now also needs a second fingerprint (dHash for pHash, pHash for
+  the others) within the setting plus 8 bits. On a library of 3,000 photos
+  this removed 25 of 534 *Loose* matches and 7 of 306 *Balanced* ones,
+  and no video match.
+- Duplicate finder: when a short clip or a GIF matched part of a longer
+  video, the sharper short clip could be the copy to keep, so resolving
+  moved the full video to the quarantine. The longer video is now always
+  kept. *Part of a longer clip* is now shown on the short clip, not on
+  whichever copy wasn't kept.
+
 ## [1.6.0] — 2026-12-09
 
 The bots download MEGA files and folders, through Real-Debrid when you
@@ -674,7 +742,8 @@ a network folder, Discord and Telegram.
 
 See [Security model](docs/security.md#known-limitations) for details.
 
-[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/Houdini99/MediaIndex/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/Houdini99/MediaIndex/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Houdini99/MediaIndex/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Houdini99/MediaIndex/compare/v1.3.0...v1.4.0

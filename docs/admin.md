@@ -107,10 +107,16 @@ scanning again. Filter by photos, GIFs and videos, sort by similarity,
 space you would free, number of copies or date, or show only groups with
 more than one uploader. **Advanced** has the fingerprint to compare (pHash,
 dHash, aHash, or pHash and dHash together), the exact number of bits that
-may differ, and the minimum number of copies per group. Because a video is
-compared frame by frame, an image that is a frame of a video lands in the
-video's group, and a short clip that is part of a longer one is marked
-*part of a longer clip*.
+may differ, and the minimum number of copies per group. A match on the
+chosen fingerprint also needs a second one (dHash for pHash, pHash for the
+others) within that number plus 8 bits. Real copies are close on every
+fingerprint, while two unrelated pictures with a similar layout can share
+a pHash by chance. Because a video is
+compared frame by frame, a short clip, or a GIF, that is part of a longer
+video lands in that video's group, marked *part of a longer clip*. The
+longer video is always the copy kept, even when the short clip is sharper.
+A photo is never grouped with a video, not even a frame grab of it: neither
+can stand in for the other.
 
 **Groups** are built around the best copy, marked ★: the most pixels,
 then the largest file, then the most tags, then the oldest. Every other
@@ -119,6 +125,16 @@ tile. When A looks like B and B looks like C but A and C don't look alike,
 A and C are not put in the same group. Each tile shows resolution, file
 size, uploader, date and tags. Click another picture to keep that one
 instead. **Export CSV** saves every group.
+
+**Compare**, beside a group's tiles, opens every copy of that group side
+by side at full quality, with its resolution, size and match. *Full size*
+draws them all at the width of the largest copy and scrolls them
+together, so you see the same spot of each copy and a smaller copy shows
+as softer detail. Clicking a picture does the same around the spot you
+clicked. *Play all* starts the videos together, muted. Pick the copy to
+keep with **Keep this**, then resolve the group or mark it *Not
+duplicates* from there. Esc closes it. On a phone two copies fit side by
+side; swipe for the rest.
 
 **Resolving takes two steps, and the first can be undone.**
 

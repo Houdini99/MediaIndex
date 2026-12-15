@@ -195,22 +195,14 @@ def hash_video_frames(path, count=DEFAULT_VIDEO_FRAMES, timeout=180.0,
 
 
 # ── Sequence distance ──────────────────────────────────────────────────────
-def seq_distance(a, b):
-    """Compare two frame-hash sequences.
+def seq_directed(a, b):
+    """(a_to_b, b_to_a): the two directed distances between frame-hash
+    sequences. A directed distance is the average, over the frames of one
+    clip, of the closest frame in the other, so `a_to_b` is small when every
+    frame of `a` turns up in `b`: `a` is part of `b`.
 
-    Returns (symmetric, containment):
-
-      symmetric   — mean of the two directed distances, where a directed
-                    distance is the average over the frames of one clip of
-                    the closest frame in the other. The reported similarity.
-      containment — the smaller of the two directed distances. Small when
-                    one clip is a segment of the other (or an image is a
-                    frame of a video), even though the symmetric distance
-                    is large because most of the longer clip matches
-                    nothing.
-
-    Both are floats in [0, 64]. For two single-frame items this reduces to
-    the plain Hamming distance.
+    Floats in [0, 64]. For two single-frame items both are the plain Hamming
+    distance.
     """
     if not a or not b:
         return float(HASH_BITS), float(HASH_BITS)
@@ -218,8 +210,22 @@ def seq_distance(a, b):
     def directed(src, dst):
         return sum(min(hamming(x, y) for y in dst) for x in src) / len(src)
 
-    a_to_b = directed(a, b)
-    b_to_a = directed(b, a)
+    return directed(a, b), directed(b, a)
+
+
+def seq_distance(a, b):
+    """Compare two frame-hash sequences.
+
+    Returns (symmetric, containment):
+
+      symmetric   — mean of the two directed distances (seq_directed). The
+                    reported similarity.
+      containment — the smaller of the two. Small when one clip is a
+                    segment of the other, even though the symmetric distance
+                    is large because most of the longer clip matches
+                    nothing.
+    """
+    a_to_b, b_to_a = seq_directed(a, b)
     return (a_to_b + b_to_a) / 2, min(a_to_b, b_to_a)
 
 

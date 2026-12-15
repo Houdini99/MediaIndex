@@ -124,6 +124,13 @@ tags (with suggestions) and its own **private** checkbox.
   purchases, which play only in Apple's own apps.
 - Files are identified by their content. Uploading a file that is already
   in the index is reported as a duplicate and skipped.
+- A file keeps the name it was uploaded with, and downloads under it.
+  This holds for every way in: this page, WebDAV and the bots. A file
+  whose name is already taken gets a number, like `IMG_0001 (2).jpg`.
+  Characters that Windows doesn't allow in file names (`< > : " / \ | ? *`)
+  become `_`, and invisible control characters are removed. Very long
+  names are shortened to 150 bytes. Files indexed by older versions keep
+  their hash names.
 - A progress bar shows how much has been sent, then *Processing…* while
   the server stores the files. Leaving the page mid-upload asks first.
 - After the upload, a summary lists what was added, what was a duplicate

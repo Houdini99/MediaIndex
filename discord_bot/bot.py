@@ -1612,7 +1612,7 @@ class IndexBot(discord.Client):
                 return (f"already indexed as a private item "
                         f"(#{dup.get('id', '?')})")
             return "already indexed (duplicate)"
-        link = f"{config.INDEX_PUBLIC_URL}/media/{dup['filepath']}"
+        link = parsing.media_link(config.INDEX_PUBLIC_URL, dup['filepath'])
         note = (f"already indexed as [#{dup.get('id', '?')}]({link}) for "
                 f"**{dup.get('uploaded_by') or 'Unknown'}**")
         tag_links = parsing.format_tag_links(dup.get('tags'),

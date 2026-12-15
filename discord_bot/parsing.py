@@ -8,13 +8,14 @@ in bots_common/parsing.py and is re-exported below.
 Nothing here scrapes HTML: the bot uploads through /api/upload.
 """
 import re
+import unicodedata
 import urllib.parse
 
 # Shared with the other bot — see bots_common/parsing.py. Re-exported so
 # callers keep using `parsing.<name>`.
 from bots_common.parsing import (  # noqa: F401
-    extract_urls, file_ext, format_duration, format_progress, media_url_info,
-    merge_tags, parse_message_tags, split_tags, strip_urls,
+    extract_urls, file_ext, format_duration, format_progress, media_link,
+    media_url_info, merge_tags, parse_message_tags, split_tags, strip_urls,
 )
 
 
@@ -53,6 +54,26 @@ def parse_link_command(text):
     if code and not _LINK_CODE.fullmatch(code):
         return None
     return code
+
+
+def attachment_name(name, limit=100):
+    """`name` as an attachment filename an embed can point at.
+
+    An embed shows an attached image through `attachment://<filename>`,
+    which only works when the name matches the one Discord stores — and
+    Discord rewrites names it does not like (spaces, most punctuation,
+    non-ASCII). Stored names are the uploader's own, so they are reduced to
+    the characters Discord keeps as they are (accents fold to their base
+    letter first: `Ünï` → `Uni`); the extension survives.
+    """
+    name = unicodedata.normalize('NFKD', name or '')
+    name = name.encode('ascii', 'ignore').decode('ascii')
+    stem, dot, ext = name.rpartition('.')
+    if not dot:
+        stem, ext = ext, ''
+    stem = re.sub(r'[^A-Za-z0-9_-]+', '_', stem).strip('_')[:limit] or 'media'
+    ext = re.sub(r'[^A-Za-z0-9]+', '', ext)
+    return f"{stem}.{ext}" if ext else stem
 
 
 def format_tag_links(tags, base_url, limit=1024):

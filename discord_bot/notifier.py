@@ -82,7 +82,7 @@ async def notify_loop(client):
 
 async def _announce(channel, event):
     fname = event['filepath']
-    url = f"{config.INDEX_PUBLIC_URL}/media/{fname}"
+    url = parsing.media_link(config.INDEX_PUBLIC_URL, fname)
     kind = _kind(event)
     emoji, noun, colour = _TYPE_STYLE[kind]
     uploader = event.get('uploaded_by') or 'Unknown'
@@ -117,9 +117,10 @@ async def _announce(channel, event):
     fits = size is not None and size <= limit
     attach = []
     if fits and not config.NOTIFY_THUMBNAIL_ONLY:
-        attach.append((media_path, fname))
+        shown = parsing.attachment_name(fname)
+        attach.append((media_path, shown))
         if kind != 'video':             # an image or a GIF shows inline
-            embed.set_image(url=f'attachment://{fname}')
+            embed.set_image(url=f'attachment://{shown}')
         elif have_thumb:
             # The video renders as its own player under the message; a
             # corner thumbnail keeps the embed itself from looking bare.

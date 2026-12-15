@@ -5,9 +5,12 @@ Pages must never be cached; media and thumbnails must be cached hard.
 The blanket `no-store` this replaces was applied to *every* response,
 including the content-addressed media routes — so 87 MB of thumbnails were
 re-fetched on every navigation and every video scrub re-downloaded ranges
-the browser already had. The names are `<sha256>.<ext>`,
-so a URL can only ever return the same bytes; the only reason not to cache
-them was an over-broad header.
+the browser already had.
+
+Thumbnails are `<sha256>.png`, so their URL only ever returns the same
+bytes. Media files keep their uploader's name, which a later upload can
+take over once the item is deleted, so the app links them as
+`/media/<name>?v=<hash prefix>`: only such a pinned URL is cached for good.
 """
 import io
 
@@ -39,10 +42,10 @@ def _upload(client, name, private=False):
 
 
 def _stored_names(client):
-    """(media filename, thumb filename) of the single uploaded row."""
+    """(pinned media URL, thumb filename) of the single uploaded row."""
     payload = client.get('/api/feed?seed=1').get_json()
     item = payload['media'][0]
-    return item['filepath'], item['thumb']
+    return item['url'], item['thumb']
 
 
 # ── Pages stay uncacheable ─────────────────────────────────────────────────
@@ -66,7 +69,7 @@ def test_media_is_cached_immutably(app, client):
     _upload(client, 'cache.png')
     fname, thumb = _stored_names(client)
 
-    for path in (f'/media/{fname}', f'/thumbs/{thumb}'):
+    for path in (fname, f'/thumbs/{thumb}'):
         resp = client.get(path)
         assert resp.status_code == 200, path
         assert resp.headers['Cache-Control'] == IMMUTABLE_CACHE, path
@@ -80,7 +83,7 @@ def test_cached_media_stays_private_to_one_browser(app, client):
     _user(client)
     _upload(client, 'cache2.png')
     fname, _ = _stored_names(client)
-    assert 'private' in client.get(f'/media/{fname}').headers['Cache-Control']
+    assert 'private' in client.get(fname).headers['Cache-Control']
 
 
 def test_private_media_is_also_cacheable_for_its_owner(app, client):
@@ -89,8 +92,8 @@ def test_private_media_is_also_cacheable_for_its_owner(app, client):
     _user(client)
     _upload(client, 'secret.png', private=True)
     fname, _ = _stored_names(client)
-    assert fname.endswith('.enc')
-    resp = client.get(f'/media/{fname}')
+    assert '.enc?v=' in fname
+    resp = client.get(fname)
     assert resp.status_code == 200
     assert resp.headers['Cache-Control'] == IMMUTABLE_CACHE
 
@@ -101,9 +104,46 @@ def test_range_requests_are_cacheable(app, client):
     _user(client)
     _upload(client, 'ranged.png', private=True)
     fname, _ = _stored_names(client)
-    resp = client.get(f'/media/{fname}', headers={'Range': 'bytes=0-5'})
+    resp = client.get(fname, headers={'Range': 'bytes=0-5'})
     assert resp.status_code == 206
     assert resp.headers['Cache-Control'] == IMMUTABLE_CACHE
+
+
+# ── A media URL that does not pin the bytes is revalidated ────────────────
+def _plain_name(client):
+    return client.get('/api/feed?seed=1').get_json()['media'][0]['filepath']
+
+
+def test_an_unpinned_media_url_is_revalidated(app, client):
+    """A link without `v` (one a bot posted, an old bookmark) names only
+    the file *name*, and a name can come back holding other bytes."""
+    from app import REVALIDATE_CACHE
+    _user(client)
+    _upload(client, 'loose.png')
+    name = _plain_name(client)
+    for path in (f'/media/{name}', f'/media/{name}?v=0123456789abcdef'):
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        assert resp.headers['Cache-Control'] == REVALIDATE_CACHE, path
+        assert 'immutable' not in resp.headers['Cache-Control'], path
+
+
+def test_a_reused_name_gets_a_new_pinned_url(app, client):
+    """Delete `cat.png`, upload a different `cat.png`: the name is free
+    again and is reused — and the URL the app links it by must differ, or
+    the browser would keep showing the deleted picture for a year."""
+    _user(client)
+    _upload(client, 'cat.png')
+    first = client.get('/api/feed?seed=1').get_json()['media'][0]
+    assert first['filepath'] == 'cat.png'
+    assert client.post(f"/delete/{first['id']}").status_code in (200, 302)
+
+    data = {'files': (io.BytesIO(_png('blue')), 'cat.png'), 'tags_0': 'x'}
+    client.post('/upload', data=data, content_type='multipart/form-data')
+    second = client.get('/api/feed?seed=2').get_json()['media'][0]
+    assert second['filepath'] == 'cat.png'
+    assert second['url'] != first['url']
+    assert client.get(second['url']).headers['Cache-Control'] == IMMUTABLE_CACHE
 
 
 # ── Errors and mutable content must not be cached ──────────────────────────
