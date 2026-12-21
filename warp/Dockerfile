@@ -18,11 +18,20 @@
 FROM golang:1.27-alpine AS build
 ARG WGCF_VERSION=v2.3.1
 ARG WIREPROXY_VERSION=v1.1.3
+# Libraries both tools still pin at versions with known CVEs, raised to the
+# fixed releases. The tools are built as `tool` dependencies of a throwaway
+# module, so these take part in Go's version selection (a plain
+# `go install pkg@version` would use each tool's own go.mod as is). Neither
+# tool has replace directives, so nothing else changes. Drop an entry once
+# the tool's own go.mod has caught up.
+ARG DEP_BUMPS="golang.org/x/net@v0.64.0 github.com/klauspost/compress@v1.20.2"
 ENV CGO_ENABLED=0
-RUN go install -trimpath -ldflags='-s -w' \
-        github.com/ViRb3/wgcf/v2@${WGCF_VERSION} \
-    && go install -trimpath -ldflags='-s -w' \
-        github.com/windtf/wireproxy/cmd/wireproxy@${WIREPROXY_VERSION}
+WORKDIR /build
+RUN go mod init warp-build \
+    && go get -tool github.com/ViRb3/wgcf/v2@${WGCF_VERSION} \
+        github.com/windtf/wireproxy/cmd/wireproxy@${WIREPROXY_VERSION} \
+    && go get ${DEP_BUMPS} \
+    && go install -trimpath -ldflags='-s -w' tool
 
 FROM alpine:3.24
 COPY --from=build /go/bin/wgcf /go/bin/wireproxy /usr/local/bin/
