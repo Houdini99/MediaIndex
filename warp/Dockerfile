@@ -34,6 +34,9 @@ RUN go mod init warp-build \
     && go install -trimpath -ldflags='-s -w' tool
 
 FROM alpine:3.24
+# Alpine security fixes the base image has not been rebuilt with yet; build
+# with `docker build --pull --no-cache` so this layer is not reused.
+RUN apk upgrade --no-cache
 COPY --from=build /go/bin/wgcf /go/bin/wireproxy /usr/local/bin/
 COPY warp/entrypoint.sh /usr/local/bin/warp-entrypoint
 # /data holds the WARP device (its WireGuard key); a named volume mounted
