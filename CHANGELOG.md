@@ -6,10 +6,20 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Upgrading
+## [1.6.2] — 2026-12-23
 
-- Rebuild the web image and both bot images with `./build.sh web discord
-  telegram`. Nothing changes in the database or the settings.
+Fixes several ways files could be lost: overlapping privacy changes,
+handing a deleted user's media to someone else, a failed save from the
+WebDAV queue, and three cleanups that could delete too much. Updating is
+recommended for everyone. The bots download GoFile links again, private
+videos no longer slip into Discord announcements, scrolling the gallery
+skips nothing, and pages load faster.
+
+### Upgrading from 1.6.1
+
+- Rebuild every image with `./build.sh --pull --no-cache`, so the security
+  updates below are included. Nothing changes in the database or the
+  settings.
 - The compose file now limits each container's memory (`mem_limit`) and
   log size. Copy both into your own compose file, and lower the limits on
   a small server.
@@ -23,6 +33,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   job can't take the whole server's memory, and keeps at most 30 MB of
   logs per container.
 
+### Security
+
+- The WARP proxy image builds its two tools with fixed versions of
+  `golang.org/x/net` and `klauspost/compress`, whose pinned versions had
+  known vulnerabilities, and takes Alpine's latest security fixes.
+
 ### Fixed
 
 - Both bots download GoFile links (`gofile.io/d/…`) again. yt-dlp 2026.12
@@ -32,8 +48,7 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   GoFile's own API with a guest account. A folder becomes one download
   per image or video, sub-folders included, like a MEGA folder, and a
   folder pasted again downloads only its new files. A folder of one video
-  still works with albums turned off (`*_ALBUM_MAX_FILES=0`). Rebuild both
-  bot images with `./build.sh discord telegram`. See
+  still works with albums turned off (`*_ALBUM_MAX_FILES=0`). See
   [Link downloads](docs/link-downloads.md#gofile).
 - Making the same item private or public twice at once, with a second
   click or a retry of a slow bulk change, could garble its file for good
@@ -819,7 +834,8 @@ a network folder, Discord and Telegram.
 
 See [Security model](docs/security.md#known-limitations) for details.
 
-[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/Houdini99/MediaIndex/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/Houdini99/MediaIndex/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/Houdini99/MediaIndex/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/Houdini99/MediaIndex/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/Houdini99/MediaIndex/compare/v1.4.0...v1.5.0
