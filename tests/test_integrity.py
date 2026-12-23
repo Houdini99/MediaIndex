@@ -14,6 +14,7 @@ import os
 import tempfile
 import time
 
+import pytest
 from PIL import Image
 from werkzeug.security import generate_password_hash
 
@@ -112,16 +113,49 @@ def test_private_media_is_not_mistaken_for_an_orphan(app):
     _ingest(_uid(), private=True)
     report = integrity.scan()
     assert report == {'missing_rows': [], 'orphan_files': [], 'orphan_thumbs': [],
-                      'placeholder_thumbs': []}
+                      'placeholder_thumbs': [], 'folder_suspect': False,
+                      'database_suspect': False}
 
 
 # ── cleanup_missing_rows() ─────────────────────────────────────────────────
 def test_cleanup_missing_rows_removes_row_and_its_thumb(app):
-    fp, th = _ingest(_uid())
+    uid = _uid()
+    fp, th = _ingest(uid)
+    kept, _ = _ingest(uid, 'green')
     os.remove(media_abs(fp))
     assert integrity.cleanup_missing_rows() == 1
-    assert get_all_media_paths() == []
+    assert [r[1] for r in get_all_media_paths()] == [kept]
     assert not os.path.exists(thumb_abs(th)), "orphaned thumbnail left behind"
+
+
+@pytest.mark.parametrize('leftover', [False, True])
+def test_cleanup_refuses_when_the_media_folder_looks_unmounted(
+        client, app, leftover):
+    """An unmounted volume shows up as an empty folder, or as one holding
+    only what was uploaded since: every row "misses" its file, and dropping
+    them would throw the whole library away."""
+    from app.auth.db import set_user_admin
+    uid = _uid()
+    set_user_admin(uid, True)
+    for color in ('red', 'green', 'blue'):
+        _ingest(uid, color)
+    os.rename(Config.UPLOAD_FOLDER, Config.UPLOAD_FOLDER + '.unmounted')
+    os.makedirs(Config.UPLOAD_FOLDER)
+    if leftover:
+        _ingest(uid, 'white')
+    before = get_all_media_paths()
+
+    assert integrity.cleanup_missing_rows() is None
+    client.post('/login', data={'username': 'integrity-user',
+                                'password': 'password123'})
+    page = client.get('/admin/integrity').get_data(as_text=True)
+    assert 'More than half of all media files are missing' in page
+    assert 'value="missing_rows"' not in page
+    page = client.post('/admin/integrity/cleanup', data={'target': 'missing_rows'},
+                       follow_redirects=True).get_data(as_text=True)
+    assert 'Nothing removed' in page
+    assert get_all_media_paths() == before
+    assert all(os.path.exists(thumb_abs(th)) for _, _, th in before)
 
 
 def test_cleanup_missing_rows_spares_healthy_rows(app):
@@ -296,3 +330,27 @@ def test_integrity_page_offers_the_rerender(client):
                        data={'target': 'placeholder_thumbs'}, follow_redirects=True)
     assert 'Re-rendered 1 image thumbnail' in resp.get_data(as_text=True)
     assert integrity.scan()['placeholder_thumbs'] == []
+
+
+@pytest.mark.parametrize('target', ['orphan_files', 'orphan_thumbs'])
+def test_orphan_cleanup_refuses_when_the_database_looks_wrong(
+        client, app, target):
+    """With an empty or old database every file looks like an orphan."""
+    from app.auth.db import set_user_admin
+    uid = _uid()
+    set_user_admin(uid, True)
+    _ingest(uid)
+    names = [f'photo{i}.png' for i in range(3)]
+    for name in names:
+        _stray(media_abs(name))
+        _stray(thumb_abs(name))
+    client.post('/login', data={'username': 'integrity-user',
+                                'password': 'password123'})
+    page = client.get('/admin/integrity').get_data(as_text=True)
+    assert 'More than half of all media files have no database entry' in page
+    assert 'value="orphan_files"' not in page and 'value="orphan_thumbs"' not in page
+    page = client.post('/admin/integrity/cleanup', data={'target': target},
+                       follow_redirects=True).get_data(as_text=True)
+    assert 'Nothing deleted' in page
+    assert all(os.path.exists(media_abs(n)) and os.path.exists(thumb_abs(n))
+               for n in names)

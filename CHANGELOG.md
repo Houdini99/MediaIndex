@@ -6,6 +6,23 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Upgrading
+
+- Rebuild the web image and both bot images with `./build.sh web discord
+  telegram`. Nothing changes in the database or the settings.
+- The compose file now limits each container's memory (`mem_limit`) and
+  log size. Copy both into your own compose file, and lower the limits on
+  a small server.
+
+### Changed
+
+- CSS and JavaScript are cached by the browser and sent compressed.
+  Until now every page downloaded all of it again. Their URLs change with
+  their content, so an update still shows at once.
+- The compose file gives every container a memory limit, so one runaway
+  job can't take the whole server's memory, and keeps at most 30 MB of
+  logs per container.
+
 ### Fixed
 
 - Both bots download GoFile links (`gofile.io/d/…`) again. yt-dlp 2026.12
@@ -18,6 +35,53 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   still works with albums turned off (`*_ALBUM_MAX_FILES=0`). Rebuild both
   bot images with `./build.sh discord telegram`. See
   [Link downloads](docs/link-downloads.md#gofile).
+- Making the same item private or public twice at once, with a second
+  click or a retry of a slow bulk change, could garble its file for good
+  without any error. Changes to one item now wait for each other, and an
+  encrypted or decrypted file is only put in place once it is complete.
+- Deleting a user and giving their media to someone else could make their
+  private files unreadable when it was interrupted, by a full disk or a
+  restart, and trying again made that permanent. Each item now changes
+  hands in one step, once its new files are complete. If some can't be
+  handed over, the user is kept and you can try again.
+- Saving a file from the **Untagged** queue no longer loses it from the
+  queue when saving fails. The WebDAV copy is deleted only after the item
+  is in the index.
+- Duplicate finder: deleting from the quarantine no longer deletes the
+  last copy of an item. It is skipped when the copy kept instead is gone,
+  and a copy that is itself in the quarantine can't be chosen as the one
+  to keep.
+- **Integrity** refuses to remove items with missing files when more than
+  half of all files are missing, which means the media folder isn't
+  mounted rather than that the files are gone.
+- Two first private uploads of an account without an encryption key could
+  each get their own key, leaving one file unreadable. Accounts created
+  on the admin panel always had a key and were not affected.
+- **Integrity** also refuses to delete orphaned files when more than half
+  of all media files have no item, which means the database is empty or
+  outdated.
+- A video that was made private or deleted while its thumbnail was still
+  being made was announced on Discord anyway, with its name, tags and
+  uploader. The bot also skips an announcement whose item was hidden or
+  deleted while the bot was offline.
+- The gallery skipped items when you deleted some while scrolling, and
+  repeated some after an upload. A page that failed to load was skipped
+  for good; it now offers **Try again**.
+- Bulk actions on more than 500 items silently left out the rest. They
+  now run in parts until everything is done, and show how far they are.
+  The server refuses a longer list instead of cutting it.
+- Private videos: a request for the last bytes of a file returned the
+  first ones, and one that ran past the end was refused.
+- The bots try an upload again when the index answers "too many requests",
+  which a big album can cause, instead of giving that file up.
+- A search or a form with a NUL character caused a server error.
+- The time a failed login took told whether the user name exists.
+- One file with an unusable name in a WebDAV folder stopped the scan of
+  everyone's folders.
+- One test wrote small images into the real `media_files` and
+  `thumbnails` folders when the suite ran on the server. No test can
+  reach those folders any more. Leftovers are called `keep.png`,
+  `keep (2).png` and so on; **Integrity** lists them as orphaned files.
 
 ## [1.6.1] — 2026-12-15
 

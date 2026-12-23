@@ -34,6 +34,7 @@ _STALE_PROMOTE = timedelta(hours=1)
 
 _lock_fh = None          # held for process lifetime — do not close
 _started = threading.Event()
+_refused = set()          # (user_id, fname) already logged as unusable
 
 
 def start_scanner():
@@ -129,31 +130,46 @@ def _register_and_process(known):
         user_id = int(entry)
         user_dir = os.path.join(Config.STAGING_DIR, entry)
         for fname in _walk_user_files(user_dir):
-            path = os.path.join(user_dir, fname)
+            # One file the database refuses (a name that isn't UTF-8, the
+            # folder of a user who is gone) must not end the scan for
+            # everyone's other files, every cycle. Logged once, not every
+            # five seconds.
             try:
-                st = os.stat(path)
-            except OSError:
-                continue  # vanished mid-scan; next cycle reconciles
-            size, mtime = st.st_size, st.st_mtime
-            row = known.get((user_id, fname))
-            if row is None:
-                sid = staging_db.insert_staging_row(user_id, fname, size, mtime)
-                # Old files (e.g. dumped while the app was down) skip the
-                # stabilization wait via the mtime-age fallback.
-                if sid and time.time() - mtime > Config.STAGING_STABLE_AGE:
-                    _process_file(sid, path)
-                continue
-            sid, known_size, known_mtime, status = row
-            changed = size != known_size or mtime != known_mtime
-            if status == 'pending':
-                if changed:
-                    staging_db.update_staging_size(sid, size, mtime)
-                else:
-                    # Unchanged since the last cycle — stable, process it.
-                    _process_file(sid, path)
-            elif status in ('ready', 'duplicate', 'unsupported', 'error') and changed:
-                # Overwritten via DAV — back through the pipeline.
-                staging_db.update_staging_size(sid, size, mtime)
+                _register_one(known, user_id, user_dir, fname)
+            except Exception:
+                if (user_id, fname) not in _refused:
+                    _refused.add((user_id, fname))
+                    logging.exception("staging scanner: skipping %r of user %s",
+                                      fname, user_id)
+
+
+def _register_one(known, user_id, user_dir, fname):
+    """Register one file, or move its row along the pipeline."""
+    path = os.path.join(user_dir, fname)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return  # vanished mid-scan; next cycle reconciles
+    size, mtime = st.st_size, st.st_mtime
+    row = known.get((user_id, fname))
+    if row is None:
+        sid = staging_db.insert_staging_row(user_id, fname, size, mtime)
+        # Old files (e.g. dumped while the app was down) skip the
+        # stabilization wait via the mtime-age fallback.
+        if sid and time.time() - mtime > Config.STAGING_STABLE_AGE:
+            _process_file(sid, path)
+        return
+    sid, known_size, known_mtime, status = row
+    changed = size != known_size or mtime != known_mtime
+    if status == 'pending':
+        if changed:
+            staging_db.update_staging_size(sid, size, mtime)
+        else:
+            # Unchanged since the last cycle — stable, process it.
+            _process_file(sid, path)
+    elif status in ('ready', 'duplicate', 'unsupported', 'error') and changed:
+        # Overwritten via DAV — back through the pipeline.
+        staging_db.update_staging_size(sid, size, mtime)
 
 
 def _process_file(sid, path):

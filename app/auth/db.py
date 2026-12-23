@@ -100,11 +100,15 @@ def get_or_create_user_enc_key(user_id):
     # Local import to avoid pulling cryptography into the auth module
     # unless we actually need it.
     from ..media.crypto import new_key
-    key = new_key()
+    # Only fills an empty column, then reads back what is stored: of two
+    # first private uploads at once, the second must use the first one's
+    # key. Overwriting it would leave the first file encrypted under a key
+    # nobody has any more.
     with db_conn() as conn:
-        conn.execute("UPDATE users.users SET enc_key=%s WHERE id=%s",
-                     (key, user_id))
-    return key
+        conn.execute("UPDATE users.users SET enc_key=%s WHERE id=%s "
+                     "AND (enc_key IS NULL OR length(enc_key) = 0)",
+                     (new_key(), user_id))
+    return get_user_enc_key(user_id)
 
 
 # ── WebDAV app password ────────────────────────────────────────────────────

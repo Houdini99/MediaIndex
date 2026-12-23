@@ -467,12 +467,14 @@ def test_a_failed_ingest_gives_the_name_back(app, monkeypatch):
 
     def boom(*a, **k):
         raise OSError('disk full')
-    monkeypatch.setattr(ingest, 'encrypt_file', boom)
     tmp = _deliver(_png(70))
-    with pytest.raises(OSError):
-        ingest_file(tmp, 'png', 't', uid, True, original_name='keep.png')
+    # Not monkeypatch.undo(): that would also undo the app fixture's temp
+    # folders, and the rest of the test would write into the real ones.
+    with monkeypatch.context() as m:
+        m.setattr(ingest, 'encrypt_file', boom)
+        with pytest.raises(OSError):
+            ingest_file(tmp, 'png', 't', uid, True, original_name='keep.png')
     assert 'keep.png.enc' not in _media_names()
-    monkeypatch.undo()
     status, _ = ingest_file(_deliver(_png(71)), 'png', 't', uid, False,
                             original_name='keep.png')
     assert status == 'ok' and 'keep.png' in _media_names()

@@ -6,6 +6,7 @@ so the rename to the final name never crosses filesystem boundaries; only
 the staging→UPLOAD_FOLDER hop may cross a Docker bind mount, and that is
 the caller's shutil.move.
 """
+import logging
 import os
 import shutil
 from datetime import datetime
@@ -14,15 +15,20 @@ from ..auth.db import get_or_create_user_enc_key, get_user_enc_key
 from ..config import Config
 from ..files import remove_if_exists
 from ..notifications import build_media_event, publish_event
-from .crypto import ENC_SUFFIX, decrypt_file, enc_name, encrypt_file, strip_enc
+from .crypto import (
+    ENC_SUFFIX, decrypt_file, enc_name, encrypt_file, plaintext_copy, strip_enc,
+)
 from .naming import claim_name
 from .db import (
     get_media_privacy_state,
     get_privacy_for_file,
     hash_exists,
     insert_media,
+    media_lock,
     media_path,
+    rename_media_file,
     set_media_paths_privacy,
+    switch_media_owner,
     thumb_path,
 )
 from .processing import (
@@ -30,6 +36,7 @@ from .processing import (
     gen_image_thumb,
     gen_placeholder_thumb,
     sha256_file,
+    versioned_thumb_name,
 )
 from .tagging import tag_list, tag_str
 from .tasks import enqueue_video_thumb
@@ -165,7 +172,18 @@ def set_media_privacy(mid, private, user_id, is_admin=False):
     Returns True on success (a flip to the current state is a no-op
     success), False when the row is missing, not owned by `user_id`
     (unless admin), or the files could not be converted.
+
+    The whole flip holds the item's lock: two at once (a second click, a
+    retry after the proxy gave up on a slow bulk change) would otherwise
+    convert the same file side by side, and the slower one could drop what
+    the faster one had just stored.
     """
+    with media_lock(mid):
+        return _flip_privacy(mid, private, user_id, is_admin)
+
+
+def _flip_privacy(mid, private, user_id, is_admin):
+    """set_media_privacy, with the item's lock held."""
     row = get_media_privacy_state(mid)
     if not row:
         return False
@@ -219,3 +237,101 @@ def set_media_privacy(mid, private, user_id, is_admin=False):
     for src, _ in converted:
         remove_if_exists(src)
     return True
+
+
+def hand_over_private_media(mid, old_uid, new_uid):
+    """Give one private item of `old_uid` to `new_uid`, its files
+    re-encrypted under the new owner's key.
+
+    The re-encrypted copies are written under new names, and one statement
+    then moves the row to the new owner and to those names. So wherever
+    this stops — a full disk, a restart — the row names complete files its
+    current owner's key opens, and running it again carries on. The media
+    file then gets its old name back, since that is the uploader's own.
+
+    Returns False when the item could not be handed over; it is then still
+    `old_uid`'s, unchanged. An item that is gone, no longer theirs or no
+    longer private is nothing left to do, which is True.
+    """
+    with media_lock(mid):
+        row = get_media_privacy_state(mid)
+        if not row:
+            return True
+        fp, th, owner, is_priv = row
+        if owner != old_uid or not is_priv:
+            return True
+        written = []
+        new_fp, new_th = fp, th
+        try:
+            old_key = get_user_enc_key(old_uid)
+            new_key = get_or_create_user_enc_key(new_uid)
+            if not old_key or not new_key:
+                return False
+            # A missing file still changes hands: it is as missing for one
+            # owner as for the other (the integrity check lists it).
+            if fp.endswith(ENC_SUFFIX) and os.path.exists(media_path(fp)):
+                plain = strip_enc(os.path.basename(fp))
+                dst = claim_name(plain, plain.rsplit('.', 1)[-1], True)
+                written.append(dst)
+                _reencrypt(mid, media_path(fp), dst, old_key, new_key)
+                new_fp = os.path.basename(dst)
+            if th and th.endswith(ENC_SUFFIX) and os.path.exists(thumb_path(th)):
+                new_th = versioned_thumb_name(th)
+                written.append(thumb_path(new_th))
+                _reencrypt(mid, thumb_path(th), thumb_path(new_th),
+                           old_key, new_key)
+        except Exception:
+            logging.exception("hand-over: media %s stays with user %s",
+                              mid, old_uid)
+            for path in written:
+                remove_if_exists(path)
+            return False
+        # Outside the try on purpose: when the connection breaks here,
+        # nobody knows whether the switch was stored, so neither set of
+        # files may be deleted. The error reaches the caller, and the old
+        # user and their key stay.
+        if not switch_media_owner(mid, (old_uid, fp, th),
+                                  (new_uid, new_fp, new_th)):
+            for path in written:
+                remove_if_exists(path)
+            return False
+        if new_th != th:
+            remove_if_exists(thumb_path(th))
+        if new_fp != fp:
+            _take_back_name(mid, new_fp, fp)
+    return True
+
+
+def _reencrypt(mid, src, dst, old_key, new_key):
+    """Write `src`, encrypted under `old_key`, to `dst` under `new_key`.
+    The plaintext in between only exists in the non-served scratch dir."""
+    name = f"handover-{mid}{os.path.splitext(strip_enc(src))[1]}"
+    with plaintext_copy(src, old_key, name) as tmp:
+        encrypt_file(tmp, dst, new_key)
+
+
+def _take_back_name(mid, current, wanted):
+    """Move a media file from `current` back to its old name `wanted`, whose
+    previous content nothing needs any more.
+
+    The file sits complete under both names (a hard link) while the row is
+    repointed, and `wanted` is replaced rather than freed, so no upload can
+    claim it in between. Where that fails, the item keeps `current`: a
+    ` (2)` in its name, and nothing lost.
+    """
+    src, dst = media_path(current), media_path(wanted)
+    link = f"{dst}.link"
+    try:
+        remove_if_exists(link)
+        os.link(src, link)
+        os.replace(link, dst)
+    except OSError:
+        logging.warning("hand-over: media %s keeps the name %s", mid, current,
+                        exc_info=True)
+        remove_if_exists(link)
+        remove_if_exists(dst)
+        return
+    if rename_media_file(mid, current, os.path.basename(wanted)):
+        remove_if_exists(src)
+    else:                       # deleted meanwhile, `current` with it
+        remove_if_exists(dst)

@@ -19,7 +19,11 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
         const gallery  = document.querySelector('.gallery');
         if (!sentinel || !gallery) return;
 
-        let page = 1, loading = false, exhausted = false;
+        let loading = false, exhausted = false;
+        // The last item loaded: the next page is "what follows it". A page
+        // number would skip or repeat items once one is deleted or uploaded.
+        const last = [...gallery.querySelectorAll('.gallery-item[data-id]')].pop();
+        let after = last ? last.dataset.id : null;
         const params = new URLSearchParams(window.location.search);
 
         const esc = MI.esc;   // shared helper (static/js/common.js)
@@ -60,17 +64,20 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
         }
 
         function loadNextPage(onDone) {
-            if (loading || exhausted) { if (onDone) onDone(false); return; }
+            if (loading || exhausted || after === null) { if (onDone) onDone(false); return; }
             loading = true;
             sentinel.innerHTML = '<div class="loader"></div>';
-            page++;
             const url = new URL('/api/media', location.origin);
             ['type','search','exclude_tags','hide_ai','private_only','sort','sort_seed'].forEach(k => {
                 const v = params.get(k);
                 if (v) url.searchParams.set(k, v);
             });
-            url.searchParams.set('page', page);
-            fetch(url).then(r => r.json()).then(data => {
+            url.searchParams.set('after', after);
+            fetch(url).then(r => {
+                if (!r.ok) throw new Error(r.status);
+                return r.json();
+            }).then(data => {
+                if (data.media.length) after = data.media[data.media.length - 1].id;
                 data.media.forEach(m => {
                     const card = createCard(m);
                     gallery.insertBefore(card, sentinel);
@@ -84,12 +91,20 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
                 }
                 loading = false;
                 if (onDone) onDone(data.media.length > 0);
-            }).catch(() => { loading = false; sentinel.innerHTML = ''; if (onDone) onDone(false); });
+            }).catch(() => {
+                // Nothing moved on, so the button (or scrolling away and
+                // back) asks for the same page again.
+                loading = false;
+                sentinel.innerHTML = '<p>Could not load more.</p>' +
+                    '<button class="btn btn-ghost" type="button" data-action="load-more">Try again</button>';
+                if (onDone) onDone(false);
+            });
         }
 
         // Lets the lightbox pull in the next page when navigating past the
         // last loaded card.
         window.__galleryLoadMore = loadNextPage;
+        MI.on('load-more', () => loadNextPage());
 
         const scrollObs = new IntersectionObserver(
             entries => { if (entries[0].isIntersecting) loadNextPage(); },
@@ -550,15 +565,50 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
         updateBulkBar();
     }
 
+    /* Send a bulk action in parts, one after the other: the server takes at
+     * most 500 ids a request (MAX_IDS), and a privacy change, which rewrites
+     * every file, has to answer before the reverse proxy gives up on it.
+     * The last part carries the counts of the earlier ones, for the one
+     * message the reloaded page shows. */
+    let bulkRunning = false;
+
+    async function bulkSend(url, ids, extra, size, onProgress) {
+        if (bulkRunning) return;
+        bulkRunning = true;
+        const count = { ok: 0, failed: 0 };
+        let done = 0;
+        try {
+            while (done < ids.length) {
+                const part = ids.slice(done, done + size);
+                const r = await MI.postJSON(url, {
+                    ...extra, ids: part, more: done + part.length < ids.length,
+                    ok_before: count.ok, failed_before: count.failed,
+                });
+                if (!r.ok) throw new Error(r.status);
+                const data = await r.json();
+                count.ok += data.deleted || data.updated || 0;
+                count.failed += data.failed || 0;
+                done += part.length;
+                if (onProgress && done < ids.length) onProgress(done);
+            }
+        } catch (err) {
+            if (!done) throw err;
+            alert(`Stopped after ${done} of ${ids.length} files. Select the rest and try again.`);
+        } finally {
+            bulkRunning = false;
+        }
+        location.reload();
+    }
+
     function bulkDelete() {
         const ids = [...selectedIds];
-        if (!ids.length) return;
+        if (!ids.length || bulkRunning) return;
         if (!confirm(`Are you sure you want to delete ${ids.length} file${ids.length !== 1 ? 's' : ''}? This cannot be undone.`)) return;
         const btn = document.getElementById('bulk-delete');
         btn.disabled = true;
         btn.textContent = 'Deleting…';
-        MI.postJSON('/delete-bulk', { ids })
-            .then(r => { if (r.ok) location.reload(); else throw new Error(); })
+        bulkSend('/delete-bulk', ids, {}, 500,
+                 done => { btn.textContent = `Deleting… ${done}/${ids.length}`; })
             .catch(() => {
                 alert('Error deleting files.');
                 btn.textContent = '🗑 Delete';
@@ -568,15 +618,20 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
 
     function bulkSetPrivacy(makePrivate) {
         const ids = [...selectedIds];
-        if (!ids.length) return;
+        if (!ids.length || bulkRunning) return;
         const s = ids.length !== 1 ? 's' : '';
         const msg = makePrivate
             ? `Make ${ids.length} file${s} private? They will be encrypted and only visible to their owner.`
             : `Make ${ids.length} file${s} public? They will be decrypted and visible to every user.`;
         if (!confirm(msg)) return;
-        MI.postJSON('/privacy-bulk', { ids, private: makePrivate })
-            .then(r => { if (r.ok) location.reload(); else throw new Error(); })
-            .catch(() => alert('Error changing privacy.'));
+        const label = document.getElementById('bulk-count');
+        const progress = done => {
+            label.textContent = `Making ${makePrivate ? 'private' : 'public'}… ${done}/${ids.length}`;
+        };
+        document.querySelectorAll('.bulk-needs-sel').forEach(b => { b.disabled = true; });
+        progress(0);
+        bulkSend('/privacy-bulk', ids, { private: makePrivate }, 10, progress)
+            .catch(() => { alert('Error changing privacy.'); updateBulkBar(); });
     }
 
     /* Bulk tag editor (add/remove tags on the selection) */
@@ -605,12 +660,10 @@ const NO_TAGS = '<span class="no-tags">No tags</span>';
         if (!bulkTagMode || !tags || !selectedIds.size) return;
         const btn = document.getElementById('bulk-tag-apply');
         btn.disabled = true;
-        MI.postJSON('/edit-bulk', {
-            ids: [...selectedIds],
+        bulkSend('/edit-bulk', [...selectedIds], {
             add: bulkTagMode === 'add' ? tags : '',
             remove: bulkTagMode === 'remove' ? tags : ''
-        })
-            .then(r => { if (r.ok) location.reload(); else throw new Error(); })
+        }, 500)
             .catch(() => { alert('Error updating tags.'); btn.disabled = false; });
     }
 

@@ -3,6 +3,7 @@
 All persistence calls go through app.auth.db — no raw SQL here.
 """
 import re
+import secrets
 from functools import wraps
 from flask import (
     render_template, request, redirect, url_for, flash, session, g, abort
@@ -144,6 +145,10 @@ def register():
     return render_template('auth/register.html')
 
 
+#: Checked against when a login names nobody; no password matches it.
+_NO_USER_HASH = generate_password_hash(secrets.token_hex(32))
+
+
 @auth_bp.route('/login', methods=('GET', 'POST'))
 @limiter.limit("5 per minute")
 def login():
@@ -153,7 +158,10 @@ def login():
 
         row = fetch_user_for_login(username)
 
-        if row and check_password_hash(row[1], password):
+        # An unknown name costs a hash too, or the time to the answer would
+        # tell which names exist.
+        valid = check_password_hash(row[1] if row else _NO_USER_HASH, password)
+        if row and valid:
             reset_failed_logins(get_remote_address())
             session.clear()
             # Must come *after* clear(): `permanent` is stored as the '_permanent'

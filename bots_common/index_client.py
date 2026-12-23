@@ -287,11 +287,12 @@ class IndexClient:
                 if resp.status >= 400:
                     logging.error("index: upload of %s failed with HTTP %s",
                                   filename, resp.status)
-                    # A 5xx is the index having a bad moment, not a verdict
+                    # A 5xx is the index having a bad moment and a 429 its
+                    # rate limit (a big album gets there), neither a verdict
                     # on the file — worth another attempt later.
                     return UploadResult(
                         'error', f"the index returned HTTP {resp.status}",
-                        retryable=resp.status >= 500)
+                        retryable=resp.status >= 500 or resp.status == 429)
                 try:
                     data = await resp.json(content_type=None)
                     result = (data.get('results') or [])[0]

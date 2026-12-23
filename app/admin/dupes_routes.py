@@ -24,6 +24,7 @@ from ..media.dupes_db import (
     fetch_dismissed_detail,
     fetch_quarantine,
     quarantine_summary,
+    quarantined_ids,
 )
 from ..request_parsing import json_ids
 
@@ -190,6 +191,9 @@ def duplicates_resolve():
         return jsonify({'error': 'keep_id and a non-empty ids list are required'}), 400
     if keep_id not in ids:
         return jsonify({'error': 'keep_id must be one of ids'}), 400
+    if keep_id in quarantined_ids():
+        return jsonify({'error': f'#{keep_id} is itself in the quarantine. '
+                                 'Reload the page.'}), 409
     before = set(tag_list((get_media_by_id(keep_id) or {}).get('tags')))
     quarantined, failed = dupes.quarantine_group(
         keep_id, [i for i in ids if i != keep_id],
@@ -289,7 +293,9 @@ def duplicates_quarantine_purge():
         flash(f'{deleted} item(s) permanently deleted — {human_size(freed)} freed.',
               'success')
     if failed:
-        flash(f'{failed} item(s) could not be deleted.', 'danger')
+        flash(f'{failed} item(s) were not deleted, because the copy kept '
+              'instead no longer exists or the delete failed. Restore them '
+              'to keep them.', 'danger')
     return redirect(url_for('admin.duplicates'))
 
 

@@ -1,8 +1,21 @@
+# At most 30 MB of log per container; without this Docker keeps all of it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
+# mem_limit below: well above what each service uses, so one runaway job (a
+# broken video in ffmpeg, say) ends that container's process instead of
+# taking the whole server's memory. Lower them on a small server, raise one
+# when `docker inspect` says OOMKilled.
 services:
   web:
     image: index-app:latest
     container_name: mediaindex-web
     restart: unless-stopped
+    mem_limit: 4g
+    logging: *logging
     # Capability hardening: drop everything the app does not need, and block
     # setuid escalation. ffmpeg here decodes video that came from outside.
     #
@@ -87,6 +100,8 @@ services:
     image: redis:7-alpine
     container_name: mediaindex-redis
     restart: unless-stopped
+    mem_limit: 256m
+    logging: *logging
     # Authenticated and kept off the shared `proxy` network: redis holds the
     # rate-limit counters, the Discord event queue, and the WsgiDAV lock
     # storage — readable and writable by anything that can reach it.
@@ -102,6 +117,8 @@ services:
     image: postgres:17-alpine
     container_name: mediaindex-postgres
     restart: unless-stopped
+    mem_limit: 1g
+    logging: *logging
     networks:
       # `backend` only, never `proxy`: the database is not internet-adjacent
       # and nothing outside this stack has any business reaching it.
@@ -123,6 +140,8 @@ services:
     image: prodrigestivill/postgres-backup-local:17
     container_name: mediaindex-pg-backup
     restart: unless-stopped
+    mem_limit: 256m
+    logging: *logging
     networks:
       - backend
     volumes:
@@ -145,6 +164,8 @@ services:
     image: index-discord-bot:latest
     container_name: mediaindex-discord-bot
     restart: unless-stopped
+    mem_limit: 2g
+    logging: *logging
     # No capabilities needed: read-only mounts, downloads land on the
     # container's own filesystem. yt-dlp here fetches attacker-chosen URLs.
     security_opt:
@@ -280,6 +301,8 @@ services:
     image: brainicism/bgutil-ytdlp-pot-provider@sha256:d7d34108b76e52c7d3b575fe9e797e4bf41c1b2a08f80c5292eff6f851ce8472
     container_name: mediaindex-bgutil
     restart: unless-stopped
+    mem_limit: 512m
+    logging: *logging
     # node runs as PID 1 otherwise, which neither reaps children nor
     # passes on the stop signal.
     init: true
@@ -309,6 +332,7 @@ services:
     image: index-warp:latest
     container_name: mediaindex-warp
     restart: unless-stopped
+    mem_limit: 128m
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -349,6 +373,8 @@ services:
     image: aiogram/telegram-bot-api@sha256:6706cc91b0d630b90e246567c1735e13c0cc152f5832e79db708d6c6de4dff3f
     container_name: mediaindex-telegram-bot-api
     restart: unless-stopped
+    mem_limit: 1g
+    logging: *logging
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -393,6 +419,8 @@ services:
     image: index-telegram-bot:latest
     container_name: mediaindex-telegram-bot
     restart: unless-stopped
+    mem_limit: 2g
+    logging: *logging
     # Same hardening as discord-bot, and still no bind mounts at all: it
     # never announces anything, so it has no reason to read thumbnails or
     # media_files. It does carry ffmpeg and yt-dlp, but only for the link

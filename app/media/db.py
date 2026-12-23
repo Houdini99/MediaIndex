@@ -21,6 +21,7 @@ silently corrupt the JSON API instead of raising.
 import hashlib
 import logging
 import os
+from contextlib import contextmanager
 
 from psycopg.rows import dict_row
 
@@ -147,10 +148,14 @@ def get_media_count(ft=None, search=None, exclude_tags=None, include_tags=None, 
         return conn.execute(q, params).fetchone()[0]
 
 
-def get_media(ft=None, search=None, exclude_tags=None, page=1, include_tags=None, viewer_id=None, private_only=False, sort='newest', sort_seed=0):
+def get_media(ft=None, search=None, exclude_tags=None, page=1, include_tags=None, viewer_id=None, private_only=False, sort='newest', sort_seed=0, after=None, limit=None):
+    """One page of the gallery. With `after`, the items that follow the item
+    with that id in the sort order (it need not exist any more), instead of
+    page number `page`: counting pages skips or repeats items as soon as
+    something is deleted or uploaded while someone scrolls."""
     conds, params = _build_where(ft, search, exclude_tags, include_tags, viewer_id, private_only)
     if sort == 'oldest':
-        order = "id ASC"
+        order, following = "id ASC", "id > %s"
     elif sort == 'random':
         # Deterministic per-seed shuffle (Knuth multiplicative hash) so
         # infinite-scroll pages don't repeat items the way RANDOM() would.
@@ -159,17 +164,25 @@ def get_media(ft=None, search=None, exclude_tags=None, page=1, include_tags=None
         # re-bind to int4. The seed arrives straight from the query string,
         # so it is folded into [0, 2**31): anything much past 3.4e9 made the
         # bigint product overflow and turned the page into a 500.
+        # The multiplier is odd, so no two ids share a position.
         seed = int(sort_seed or 0) % 2**31
         order = f"mod(((id + {seed})::bigint * 2654435761), 4294967296)"
+        following = f"{order} > %s"
+        if after is not None:
+            after = ((after + seed) * 2654435761) % 4294967296
     else:
-        order = "id DESC"
+        order, following = "id DESC", "id < %s"
+    if after is not None:
+        conds.append(following)
+        params.append(after)
+    offset = 0 if after is not None else (page - 1) * Config.PAGE_SIZE
     with db_conn() as conn:
         cur = conn.cursor(row_factory=dict_row)
         q = f"SELECT {MEDIA_COLUMNS} FROM media.media"
         if conds:
             q += " WHERE " + " AND ".join(conds)
         q += f" ORDER BY {order}"
-        q += f" LIMIT {Config.PAGE_SIZE} OFFSET {(page - 1) * Config.PAGE_SIZE}"
+        q += f" LIMIT {int(limit or Config.PAGE_SIZE)} OFFSET {offset}"
         cur.execute(q, params)
         data = cur.fetchall()
 
@@ -253,6 +266,27 @@ def filepath_taken(names):
         return conn.execute(
             "SELECT 1 FROM media.media WHERE filepath = ANY(%s) LIMIT 1",
             (names,)).fetchone() is not None
+
+
+#: First half of the advisory lock key of media_lock. Arbitrary; the
+#: two-part form keeps it apart from the app's single-number locks.
+_MEDIA_LOCK_CLASS = 0x6D656469
+
+
+@contextmanager
+def media_lock(mid):
+    """Hold the lock on one item's files, waiting for whoever has it.
+
+    For the operations that rewrite an item's files under other names (the
+    privacy flip, handing it to another user): read the row inside the
+    block, since it may have changed while this waited. Works across the
+    gunicorn workers, and is released if the process dies. It takes one
+    pooled connection for as long as the block runs.
+    """
+    with db_conn() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(%s::int, hashint8(%s::bigint))",
+                     (_MEDIA_LOCK_CLASS, mid))
+        yield
 
 
 def get_media_privacy_state(mid):
@@ -629,15 +663,37 @@ def get_media_owned_by(uid):
 
 
 def reassign_media_owner(old_uid, new_uid):
-    """Reassign all of old_uid's media rows to new_uid. Returns rows changed.
+    """Reassign old_uid's public media rows to new_uid. Returns rows changed.
 
-    Only valid when old_uid has no private (encrypted) media — encrypted
-    files can only be decrypted with the original owner's key.
+    Private rows are left alone: their files only open with the old owner's
+    key, so they go one by one through ingest.hand_over_private_media.
     """
     with db_conn() as conn:
         return conn.execute(
-            "UPDATE media.media SET uploaded_by=%s WHERE uploaded_by=%s",
+            "UPDATE media.media SET uploaded_by=%s "
+            "WHERE uploaded_by=%s AND NOT is_private",
             (new_uid, old_uid)).rowcount
+
+
+def switch_media_owner(mid, old, new):
+    """Move one row from `old` to `new`, both (uploaded_by, filepath, thumb),
+    in one statement. Returns False, changing nothing, when the row no
+    longer reads `old`."""
+    with db_conn() as conn:
+        return conn.execute(
+            "UPDATE media.media SET uploaded_by=%s, filepath=%s, thumb=%s "
+            "WHERE id=%s AND uploaded_by=%s AND filepath=%s "
+            "AND thumb IS NOT DISTINCT FROM %s",
+            (*new, mid, *old)).rowcount > 0
+
+
+def rename_media_file(mid, old_name, new_name):
+    """Repoint one row from the stored file `old_name` to `new_name`.
+    Returns False when the row no longer names `old_name`."""
+    with db_conn() as conn:
+        return conn.execute(
+            "UPDATE media.media SET filepath=%s WHERE id=%s AND filepath=%s",
+            (new_name, mid, old_name)).rowcount > 0
 
 
 def delete_media_for_user(uid):

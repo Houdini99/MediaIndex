@@ -11,6 +11,7 @@ goal is confidentiality of file contents at rest.
 """
 import contextlib
 import os
+import secrets
 from typing import Iterator, Optional
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -55,10 +56,31 @@ def _counter_at(nonce: bytes, byte_offset: int) -> bytes:
     return ((n + advance) % (1 << 128)).to_bytes(NONCE_BYTES, 'big')
 
 
+@contextlib.contextmanager
+def _whole_file(dst_path: str):
+    """Open a scratch file beside `dst_path` for writing and rename it over
+    `dst_path` when the block succeeds; on an error, remove it.
+
+    So `dst_path` only ever holds a complete file. Two writers of one path
+    each finish their own copy instead of mixing their bytes in one, which
+    in CTR mode, with no auth tag, is silent and permanent corruption.
+    """
+    tmp = f"{dst_path}.{secrets.token_hex(4)}.part"
+    try:
+        with open(tmp, 'wb') as fh:
+            yield fh
+        os.replace(tmp, dst_path)
+    except BaseException:
+        remove_if_exists(tmp)
+        raise
+
+
 def encrypt_file(src_path: str, dst_path: str, key: bytes) -> None:
+    """Encrypt `src_path` to `dst_path`, which appears complete or not at
+    all (see _whole_file)."""
     nonce = os.urandom(NONCE_BYTES)
     cipher = Cipher(algorithms.AES(key), modes.CTR(nonce)).encryptor()
-    with open(src_path, 'rb') as src, open(dst_path, 'wb') as dst:
+    with open(src_path, 'rb') as src, _whole_file(dst_path) as dst:
         dst.write(nonce)
         while True:
             chunk = src.read(CHUNK_SIZE)
@@ -116,8 +138,8 @@ def iter_decrypted(
 
 def decrypt_file(src_path: str, dst_path: str, key: bytes) -> None:
     """Write the whole plaintext of `src_path` to `dst_path`, streamed in
-    chunks — the inverse of encrypt_file."""
-    with open(dst_path, 'wb') as out:
+    chunks — the inverse of encrypt_file, and like it all or nothing."""
+    with _whole_file(dst_path) as out:
         for chunk in iter_decrypted(src_path, key):
             out.write(chunk)
 

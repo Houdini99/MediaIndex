@@ -20,9 +20,11 @@ def tag_list(tags):
     """Stored tag string → list of stripped, non-empty tags.
 
     Accepts None (an unset `tags` column) and returns an empty list, so
-    callers do not each need their own `or ''` guard.
+    callers do not each need their own `or ''` guard. NUL characters are
+    dropped: PostgreSQL cannot store them, in a tag or in a search for one.
     """
-    return [t.strip() for t in (tags or '').split(',') if t.strip()]
+    parts = (tags or '').replace('\0', '').split(',')
+    return [t.strip() for t in parts if t.strip()]
 
 
 def tag_str(tags):

@@ -40,7 +40,6 @@ from ..auth.db import (
     update_user_password,
     set_user_admin,
     get_user_enc_key,
-    get_or_create_user_enc_key,
     fetch_banned_ips,
     fetch_watchlist_ips,
     ban_ip,
@@ -59,9 +58,7 @@ from ..media.db import (
     reassign_media_owner,
     delete_media_for_user,
     delete_media_rows,
-    media_path,
     remove_media_files,
-    thumb_path,
 )
 
 
@@ -139,44 +136,31 @@ def create_user():
     return redirect(url_for('admin.panel'))
 
 
-def _reencrypt_file(path, old_key, new_key):
-    """Re-encrypt an '.enc' file in place under a different user key.
-
-    The decrypted intermediate is written to the non-served scratch dir (not
-    beside `path` in UPLOAD_FOLDER/THUMB_FOLDER) so this user's plaintext is
-    never momentarily reachable through the serving routes.
-    """
-    from ..media.crypto import encrypt_file, plaintext_copy
-    with plaintext_copy(path, old_key, os.path.basename(path) + '.reenc') as tmp:
-        encrypt_file(tmp, path, new_key)
-
-
 def _reassign_user_media(old_uid, new_uid):
     """Hand old_uid's media to new_uid before deletion.
 
     Private files are re-encrypted with the new owner's key (the old key is
-    deleted with the user, which would otherwise leave them undecryptable).
+    deleted with the user, which would otherwise leave them undecryptable),
+    one item at a time: see ingest.hand_over_private_media.
     Private rows whose key is already missing can never be decrypted again,
     so they are deleted instead of reassigned.
-    """
-    from ..media.crypto import ENC_SUFFIX
 
-    rows = get_media_owned_by(old_uid)
-    private_rows = [r for r in rows if r[3]]
-    if private_rows:
-        old_key = get_user_enc_key(old_uid)
-        if old_key:
-            new_key = get_or_create_user_enc_key(new_uid)
-            for _, fp, th, _ in private_rows:
-                for path in (media_path(fp) if fp else None,
-                             thumb_path(th) if th else None):
-                    if path and path.endswith(ENC_SUFFIX) and os.path.exists(path):
-                        _reencrypt_file(path, old_key, new_key)
-        else:
-            for _, fp, th, _ in private_rows:
-                remove_media_files(fp, th)
-            delete_media_rows([r[0] for r in private_rows])
-    return reassign_media_owner(old_uid, new_uid)
+    Returns (reassigned, left): items still old_uid's afterwards, whose key
+    must therefore not be deleted. Running it again picks up only those.
+    """
+    from ..media.ingest import hand_over_private_media
+
+    private_rows = [r for r in get_media_owned_by(old_uid) if r[3]]
+    moved = 0
+    if private_rows and get_user_enc_key(old_uid):
+        moved = sum(hand_over_private_media(r[0], old_uid, new_uid)
+                    for r in private_rows)
+    elif private_rows:
+        for _, fp, th, _ in private_rows:
+            remove_media_files(fp, th)
+        delete_media_rows([r[0] for r in private_rows])
+    moved += reassign_media_owner(old_uid, new_uid)
+    return moved, len(get_media_owned_by(old_uid))
 
 
 @admin_bp.route('/users/<int:user_id>/delete', methods=('POST',))
@@ -203,7 +187,13 @@ def remove_user(user_id):
         if not target:
             flash('Invalid reassignment target.', 'danger')
             return redirect(url_for('admin.panel'))
-        n = _reassign_user_media(user_id, target_id)
+        n, left = _reassign_user_media(user_id, target_id)
+        if left:
+            # Deleting the user would delete the key those items need.
+            flash(f'User not deleted: {left} media item(s) could not be '
+                  f'handed to {target[1]} ({n} were). Nothing is lost. Check '
+                  'the log and the free disk space, then try again.', 'danger')
+            return redirect(url_for('admin.panel'))
         detail = f'{n} media item(s) reassigned.'
         media = f'{n} given to {target[1]}'
     else:
@@ -357,19 +347,32 @@ def integrity():
     )
 
 
+def _flash_orphans(n, what):
+    if n is None:
+        flash('Nothing deleted: more than half of all media files have no '
+              'database entry, which looks like an empty or outdated '
+              'database. Check it first.', 'danger')
+    else:
+        flash(f'Deleted {n} orphaned {what}.', 'success')
+
+
 @admin_bp.route('/integrity/cleanup', methods=('POST',))
 @admin_required
 def integrity_cleanup():
     target = request.form.get('target', '')
     if target == 'missing_rows':
         n = cleanup_missing_rows()
-        flash(f'Removed {n} database row(s) whose media file was missing.', 'success')
+        if n is None:
+            flash('Nothing removed: more than half of all media files are '
+                  'missing, which looks like a media folder that is not '
+                  'mounted. Check it first.', 'danger')
+        else:
+            flash(f'Removed {n} database row(s) whose media file was missing.',
+                  'success')
     elif target == 'orphan_files':
-        n = cleanup_orphan_files()
-        flash(f'Deleted {n} orphaned media file(s).', 'success')
+        _flash_orphans(cleanup_orphan_files(), 'media file(s)')
     elif target == 'orphan_thumbs':
-        n = cleanup_orphan_thumbs()
-        flash(f'Deleted {n} orphaned thumbnail(s).', 'success')
+        _flash_orphans(cleanup_orphan_thumbs(), 'thumbnail(s)')
     elif target == 'placeholder_thumbs':
         queued, rerendered, failed = rerender_placeholder_thumbs()
         if queued:

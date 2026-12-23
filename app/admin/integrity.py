@@ -55,6 +55,12 @@ def scan():
       orphan_thumbs — [(name, size)] thumbnails no row references
       placeholder_thumbs — [(id, filepath, thumb)] rows still showing the
                       placeholder instead of a real thumbnail
+      folder_suspect — True when more than half of all rows miss their
+                      file: far likelier a media folder that is unmounted
+                      or half restored than that many files really gone
+      database_suspect — True when more than half of all media files have
+                      no row: far likelier an empty or old database than
+                      that many strays
     """
     rows = get_all_media_paths()
     media_refs = {os.path.basename(fp) for _, fp, _ in rows if fp}
@@ -85,6 +91,8 @@ def scan():
         'orphan_files': orphan_files,
         'orphan_thumbs': orphan_thumbs,
         'placeholder_thumbs': placeholder_thumbs,
+        'folder_suspect': len(missing_rows) * 2 > len(rows),
+        'database_suspect': len(orphan_files) * 2 > len(disk_media),
     }
 
 
@@ -108,8 +116,16 @@ def _is_placeholder(name, disk_thumbs):
 
 def cleanup_missing_rows():
     """Drop media rows whose file is gone; also remove their now-orphaned
-    thumbnails. Re-scans first so only currently-missing rows are touched."""
-    missing = scan()['missing_rows']
+    thumbnails. Re-scans first so only currently-missing rows are touched.
+
+    Returns how many were dropped, or None when it refused because the
+    media folder itself looks wrong (scan()'s folder_suspect): dropping the
+    rows then would delete every tag, owner and date of a library whose
+    files are fine."""
+    report = scan()
+    if report['folder_suspect']:
+        return None
+    missing = report['missing_rows']
     for _, _, th in missing:
         if th:
             remove_if_exists(thumb_path(th))
@@ -149,9 +165,14 @@ def rerender_placeholder_thumbs():
 
 def _remove_orphans(key, folder):
     """Delete the files scan() lists under `key` from `folder`; returns
-    how many were removed."""
+    how many were removed, or None when it refused because the database
+    looks wrong (scan()'s database_suspect): the "orphans" would then be
+    the library itself."""
+    report = scan()
+    if report['database_suspect']:
+        return None
     return sum(remove_if_exists(os.path.join(folder, name))
-               for name, _ in scan()[key])
+               for name, _ in report[key])
 
 
 def cleanup_orphan_files():

@@ -160,6 +160,11 @@ def test_api_server_error_is_retryable_but_a_client_error_is_not(tmp_path):
                  .upload(str(f), 'pic.png', 'cats'))
     assert server.status == 'error' and server.retryable is True
 
+    # The index's own rate limit, which a big album reaches.
+    limited = run(_api_client(FakeResponse(status=429))
+                  .upload(str(f), 'pic.png', 'cats'))
+    assert limited.status == 'error' and limited.retryable is True
+
     client_err = run(_api_client(FakeResponse(status=413))
                      .upload(str(f), 'pic.png', 'cats'))
     assert client_err.status == 'error' and client_err.retryable is False

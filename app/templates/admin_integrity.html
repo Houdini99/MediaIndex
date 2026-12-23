@@ -19,7 +19,7 @@
   <div class="admin-section">
     <div class="admin-section-head">
       <div class="admin-section-title">Database rows with missing files <span class="count-badge {{ 'ok' if not report.missing_rows }}">{{ report.missing_rows|length }}</span></div>
-      {% if report.missing_rows %}
+      {% if report.missing_rows and not report.folder_suspect %}
       <form method="post" action="{{ url_for('admin.integrity_cleanup') }}" class="inline-form"
             data-confirm="Delete {{ report.missing_rows|length }} database row(s) and their leftover thumbnails? The media files are already gone.">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
@@ -29,7 +29,11 @@
       {% endif %}
     </div>
     {% if report.missing_rows %}
+    {% if report.folder_suspect %}
+    <p class="admin-note"><strong>More than half of all media files are missing.</strong> The media folder is probably not mounted, or only partly restored, so removing these entries is turned off. Check the folder, then reload this page.</p>
+    {% else %}
     <p class="admin-note">These media entries point to files that no longer exist on disk. Removing them deletes the database rows and any leftover thumbnails.</p>
+    {% endif %}
     <div class="tag-result-scroll">
       <table class="admin-table">
         <thead><tr><th>ID</th><th>Missing file</th></tr></thead>
@@ -52,7 +56,7 @@
       <div class="admin-section-title">Orphaned media files <span class="count-badge {{ 'ok' if not report.orphan_files }}">{{ report.orphan_files|length }}</span>
         {% if report.orphan_files %}<span class="size-note">{{ orphan_files_size }}</span>{% endif %}
       </div>
-      {% if report.orphan_files %}
+      {% if report.orphan_files and not report.database_suspect %}
       <form method="post" action="{{ url_for('admin.integrity_cleanup') }}" class="inline-form"
             data-confirm="Permanently delete {{ report.orphan_files|length }} file(s) ({{ orphan_files_size }}) from disk? This cannot be undone.">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>
@@ -62,7 +66,11 @@
       {% endif %}
     </div>
     {% if report.orphan_files %}
+    {% if report.database_suspect %}
+    <p class="admin-note"><strong>More than half of all media files have no database entry.</strong> The database is probably empty or an old backup, so deleting these files is turned off. Check the database, then reload this page.</p>
+    {% else %}
     <p class="admin-note">Files in the media folder that no database row references. Deleting them frees disk space; they are not shown anywhere in the app.</p>
+    {% endif %}
     <div class="tag-result-scroll">
       <table class="admin-table">
         <thead><tr><th>File</th><th>Size</th></tr></thead>
@@ -85,7 +93,7 @@
       <div class="admin-section-title">Orphaned thumbnails <span class="count-badge {{ 'ok' if not report.orphan_thumbs }}">{{ report.orphan_thumbs|length }}</span>
         {% if report.orphan_thumbs %}<span class="size-note">{{ orphan_thumbs_size }}</span>{% endif %}
       </div>
-      {% if report.orphan_thumbs %}
+      {% if report.orphan_thumbs and not report.database_suspect %}
       <form method="post" action="{{ url_for('admin.integrity_cleanup') }}" class="inline-form"
             data-confirm="Permanently delete {{ report.orphan_thumbs|length }} thumbnail(s)?">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"/>

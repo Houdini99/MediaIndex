@@ -82,6 +82,13 @@ async def notify_loop(client):
 
 async def _announce(channel, event):
     fname = event['filepath']
+    media_path = os.path.join(config.MEDIA_DIR, fname)
+    size = os.path.getsize(media_path) if os.path.isfile(media_path) else None
+    if size is None and os.path.isdir(config.MEDIA_DIR):
+        # Deleted or made private while the event waited, for example while
+        # the bot was offline. Its name and tags are no longer public.
+        logging.info("notifier: skipping an item that is no longer public")
+        return
     url = parsing.media_link(config.INDEX_PUBLIC_URL, fname)
     kind = _kind(event)
     emoji, noun, colour = _TYPE_STYLE[kind]
@@ -102,8 +109,6 @@ async def _announce(channel, event):
     # AttributeError here would take out the whole announcement.
     limit = getattr(getattr(channel, 'guild', None), 'filesize_limit', None) \
         or config.DEFAULT_FILESIZE_LIMIT
-    media_path = os.path.join(config.MEDIA_DIR, fname)
-    size = os.path.getsize(media_path) if os.path.isfile(media_path) else None
     thumb = event.get('thumb')
     thumb_path = os.path.join(config.THUMB_DIR, thumb) if thumb else None
     have_thumb = bool(thumb_path and os.path.isfile(thumb_path))

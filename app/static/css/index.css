@@ -710,6 +710,7 @@
     #scroll-sentinel {
         height: 56px;
         display: flex;
+        gap: 12px;
         align-items: center;
         justify-content: center;
         color: var(--muted);

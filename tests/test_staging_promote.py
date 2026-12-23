@@ -86,6 +86,61 @@ def test_promote_vanished_file(client, logged_in, ready_item):
     assert list_staging(logged_in) == []
 
 
+@pytest.mark.parametrize('fails_in', ['ingest_file', 'copyfile'])
+def test_a_failed_promote_leaves_the_file_in_the_queue(
+        client, logged_in, ready_item, monkeypatch, fails_in):
+    """The inbox file may be the only copy there is, so it stays until the
+    item is indexed."""
+    from app.media import staging_routes
+    from app.media.staging import scan_once
+    from app.media.staging_db import list_staging
+    path = os.path.join(Config.STAGING_DIR, str(logged_in), 'photo.jpg')
+
+    def disk_full(src, dst=None, *a, **k):
+        if fails_in == 'copyfile':
+            with open(dst, 'wb') as fh:
+                fh.write(b'half')
+        raise OSError(28, 'No space left on device')
+    with monkeypatch.context() as m:
+        m.setattr(staging_routes if fails_in == 'ingest_file'
+                  else staging_routes.shutil, fails_in, disk_full)
+        with pytest.raises(OSError):
+            client.post(f"/api/staging/{ready_item['id']}/promote",
+                        data={'tags': 'x'})
+    assert os.path.isfile(path)
+    assert [n for n in os.listdir(Config.UPLOAD_FOLDER) if n != '.tmp'] == []
+    scan_once()
+    row = list_staging(logged_in)[0]
+    assert (row['id'], row['status']) == (ready_item['id'], 'ready')
+
+    resp = client.post(f"/api/staging/{row['id']}/promote", data={'tags': 'x'})
+    assert resp.get_json()['status'] == 'ok'
+    assert not os.path.exists(path) and list_staging(logged_in) == []
+
+
+def test_a_file_overwritten_during_the_promote_is_kept(
+        client, logged_in, ready_item, monkeypatch):
+    """The new content is another file: the scanner queues it again."""
+    from app.media import staging_routes
+    from app.media.staging import scan_once
+    from app.media.staging_db import list_staging
+    path = os.path.join(Config.STAGING_DIR, str(logged_in), 'photo.jpg')
+    real = staging_routes.ingest_file
+
+    def overwritten_meanwhile(*a, **k):
+        result = real(*a, **k)
+        with open(path, 'wb') as fh:
+            fh.write(b'a different, longer upload' * 100)
+        return result
+    monkeypatch.setattr(staging_routes, 'ingest_file', overwritten_meanwhile)
+    resp = client.post(f"/api/staging/{ready_item['id']}/promote",
+                       data={'tags': 'x'})
+    assert resp.get_json()['status'] == 'ok'
+    assert os.path.isfile(path)
+    scan_once()
+    assert [r['fname'] for r in list_staging(logged_in)] == ['photo.jpg']
+
+
 def test_promote_of_still_uploading_file_refused(client, logged_in, ready_item):
     """A file that changed after being scanned (stalled DAV transfer that
     resumed) must not be promoted — moving it would truncate the upload."""

@@ -867,6 +867,53 @@ def test_purge_deletes_rows_and_files(app, admin):
     assert dupes_db.quarantined_ids() == set()
 
 
+def _quarantined_pair(uid):
+    original = _gradient()
+    keeper = _add_media(uid, 'a', original)
+    loser = _add_media(uid, 'b', original.copy())
+    assert dupes.quarantine_group(keeper, [loser], False, uid) == (1, 0)
+    return keeper, loser
+
+
+@pytest.mark.parametrize('gone', ['row', 'file'])
+def test_purge_spares_an_item_whose_kept_copy_is_gone(app, admin, gone):
+    """With the keeper deleted, the quarantined copy is the last one."""
+    from app.media.db import delete_media
+    uid = admin[0]
+    keeper, loser = _quarantined_pair(uid)
+    if gone == 'row':
+        assert delete_media(keeper, uid)
+    else:
+        os.remove(os.path.join(Config.UPLOAD_FOLDER, 'a.png'))
+
+    assert dupes.purge_quarantine(None, uid) == (0, 1, 0)
+    assert get_media_by_id(loser) is not None
+    assert os.path.exists(os.path.join(Config.UPLOAD_FOLDER, 'b.png'))
+    assert dupes_db.quarantined_ids() == {loser}, 'no longer restorable'
+
+
+def test_a_group_cannot_be_quarantined_from_both_sides(app, admin, client):
+    """A page left open still offers the copy that was quarantined since."""
+    uid, username, password = admin
+    keeper, loser = _quarantined_pair(uid)
+    assert dupes.quarantine_group(loser, [keeper], False, uid) == (0, 1)
+    client.post('/login', data={'username': username, 'password': password})
+    resp = client.post('/admin/duplicates/resolve',
+                       json={'ids': [keeper, loser], 'keep_id': loser})
+    assert resp.status_code == 409 and 'quarantine' in resp.get_json()['error']
+    assert dupes_db.quarantined_ids() == {loser}
+
+
+def test_purge_follows_a_keeper_that_was_quarantined_later(app, admin):
+    """b was replaced by a, then a by c: c is kept, so both may go."""
+    uid = admin[0]
+    keeper, loser = _quarantined_pair(uid)
+    last = _add_media(uid, 'c', _gradient())
+    assert dupes.quarantine_group(last, [keeper], False, uid) == (1, 0)
+    assert dupes.purge_quarantine(None, uid)[:2] == (2, 0)
+    assert get_media_by_id(last) is not None
+
+
 def test_resolve_all_dry_run_changes_nothing(app, admin):
     uid = admin[0]
     original = _gradient()

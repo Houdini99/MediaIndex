@@ -133,6 +133,15 @@ def staging_file(sid):
     return send_file(path, mimetype=mime, conditional=True)
 
 
+def _as_scanned(path, row):
+    """Whether the file at `path` is still the one the scanner recorded."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return False
+    return st.st_size == row['size'] and st.st_mtime == row['mtime']
+
+
 @media_bp.route('/api/staging/<int:sid>/promote', methods=['POST'])
 @login_required
 def staging_promote(sid):
@@ -141,6 +150,7 @@ def staging_promote(sid):
         abort(404)
     if not staging_db.claim_for_promote(sid, g.user['id']):
         return jsonify({'error': 'not ready'}), 409
+    tmp = None
     try:
         path = _own_staging_path(row)
         if not os.path.isfile(path):
@@ -153,19 +163,24 @@ def staging_promote(sid):
         # scanner to mark it ready, but moving it out from under the open
         # write handle would silently truncate it. If the file no longer
         # matches the scanned snapshot, hand it back to the scanner.
-        st = os.stat(path)
-        if st.st_size != row['size'] or st.st_mtime != row['mtime']:
+        if not _as_scanned(path, row):
             staging_db.release_claim(sid)
             return jsonify({'error': 'file is still being uploaded'}), 409
         tags = request.form.get('tags', '')
         is_private = form_flag(request.form.get('private'))
         ext = os.path.splitext(row['fname'])[1].lstrip('.').lower()
-        # Deliver the file into UPLOAD_FOLDER first (shutil.move survives
-        # the staging→media_files Docker bind-mount boundary), then hand it
-        # to the shared pipeline.
+        # A copy goes to the shared pipeline, and the inbox file is only
+        # deleted once that has indexed it: if anything fails on the way,
+        # or the process dies, the file is still in the queue. (Across the
+        # staging→media_files Docker bind-mount boundary a move would be a
+        # copy and a delete anyway.)
         fd, tmp = tempfile.mkstemp(dir=Config.UPLOAD_FOLDER, suffix=f'.{ext}')
         os.close(fd)
-        shutil.move(path, tmp)
+        shutil.copyfile(path, tmp)
+        if not _as_scanned(path, row):      # written to while it was copied
+            remove_if_exists(tmp)
+            staging_db.release_claim(sid)
+            return jsonify({'error': 'file is still being uploaded'}), 409
         # Reuse the scanner's already-rendered thumbnail (same source file,
         # same size) instead of running Pillow/ffmpeg a second time.
         premade = None
@@ -178,11 +193,15 @@ def staging_promote(sid):
         status, _fh = ingest_file(tmp, ext, tags, g.user['id'], is_private,
                                   premade_thumb=premade,
                                   original_name=os.path.basename(row['fname']))
-        # Either way the file has left staging: clear the queue entry.
+        # Indexed, or in the index already: the inbox copy can go. One that
+        # was overwritten since is a new file, and the scanner's to find.
+        if _as_scanned(path, row):
+            remove_if_exists(path)
         staging_db.remove_staging_thumb(row['thumb'])
         staging_db.delete_staging_row(sid)
         return jsonify({'status': status})
     except Exception:
+        remove_if_exists(tmp)
         staging_db.release_claim(sid, status=row['status'])
         raise
 

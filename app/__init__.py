@@ -1,11 +1,15 @@
 """Application factory."""
+import logging
 import os
+
+import psycopg
 from flask import Flask
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
 
 from .config import Config
 from .extensions import csrf, limiter
 from .proxy import DEFAULT_TRUSTED, TrustedProxyFix, parse_networks
+from .static_files import init_static, is_current_version
 
 
 def create_app():
@@ -65,6 +69,16 @@ def create_app():
         from .media.staging import start_scanner
         start_scanner()
 
+    init_static(app)
+
+    # ── Unstorable input ──────────────────────────────────────────────────
+    # A NUL character or an id beyond bigint, which only a hand-made request
+    # sends: the request is bad, not the server.
+    @app.errorhandler(psycopg.DataError)
+    def unstorable_input(exc):
+        logging.warning("database refused a value: %s", exc)
+        return 'Bad request', 400
+
     # ── Template filter ───────────────────────────────────────────────────
     @app.template_filter('basename')
     def basename_filter(path):
@@ -86,7 +100,7 @@ def create_app():
             "connect-src 'self'; "
             "font-src 'self';"
         )
-        _apply_cache_policy(response)
+        _apply_cache_policy(response, app)
         response.headers['X-Robots-Tag'] = 'noindex, nofollow, noarchive, nosnippet'
         response.headers['X-Frame-Options'] = 'DENY'
         response.headers['X-Content-Type-Options'] = 'nosniff'
@@ -127,7 +141,7 @@ REVALIDATE_CACHE = 'private, no-cache'
 IMMUTABLE_CACHE = 'private, max-age=31536000, immutable'
 
 
-def _apply_cache_policy(response):
+def _apply_cache_policy(response, app):
     """`no-store` for pages, long-lived caching for immutable media.
 
     The blanket `no-store` this replaces was applied to *every* response,
@@ -142,6 +156,12 @@ def _apply_cache_policy(response):
     leak across accounts.
     """
     from flask import g, request
+    if request.endpoint == 'static' and response.status_code in (200, 206, 304):
+        # CSS, JavaScript and icons. The pages link them by a URL that
+        # changes with the content (static_files.py).
+        response.headers['Cache-Control'] = (
+            IMMUTABLE_CACHE if is_current_version(app) else REVALIDATE_CACHE)
+        return
     if (request.endpoint in IMMUTABLE_ENDPOINTS
             and response.status_code in (200, 206)):
         if (request.endpoint == 'media.serve_media'

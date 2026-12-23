@@ -26,7 +26,7 @@ import threading
 from ..config import Config
 from ..files import remove_if_exists
 from .crypto import encrypt_file, plaintext_copy, strip_enc
-from .db import replace_thumb
+from .db import get_media_by_hash, replace_thumb
 
 _queue = queue.Queue()
 _started = threading.Event()
@@ -70,11 +70,24 @@ def _run_job(src_path, thumb_dst, key, notify_event):
     except Exception:
         logging.exception("thumbnail worker: job failed for %s", src_path)
     finally:
-        if notify_event:
+        if notify_event and _still_public(notify_event):
             # Announce even if the render failed — the media row exists
             # either way; the placeholder thumb is attached instead.
             from ..notifications import publish_event
             publish_event(notify_event)
+
+
+def _still_public(event):
+    """Whether the item an announcement is about may still be announced.
+    Rendering can take minutes, and its owner may have deleted it or made
+    it private since the event was built at upload."""
+    try:
+        row = get_media_by_hash(event['filehash'])
+    except Exception:
+        logging.exception("thumbnail worker: not announcing an item whose "
+                          "privacy can't be checked")
+        return False
+    return bool(row) and not row[5]
 
 
 def _process(src_path, thumb_dst, key):

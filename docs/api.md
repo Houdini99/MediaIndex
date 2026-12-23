@@ -50,7 +50,7 @@ a login, and every query only returns private items to their owner.
 |---|---|
 | `GET /media/<file>`, `GET /thumbs/<file>` | A media file or thumbnail. Private files are decrypted on the fly, with `Range` support. |
 | `GET /mediadata/<id>` | One item's details as JSON, including `can_edit`: whether you may edit or delete it |
-| `GET /api/media` | A gallery page as JSON, for infinite scrolling. Same query as `/`, plus `page` and `sort_seed` for random order. |
+| `GET /api/media` | A gallery page as JSON, for infinite scrolling. Same query as `/`, plus `sort_seed` for random order, and either `after` (the id of the last item you have; deletes and uploads in between skip or repeat nothing) or `page`. |
 | `GET /api/feed` | A feed page as JSON. Query: `types`, `search`, `include_tags`, `exclude_tags`, `hide_ai`, `seed`, `page`. |
 | `GET /api/tags` | Every tag the user can see, for suggestions |
 | `POST /edit/<id>` | Set an item's tags (owner or admin). A scripted call (`X-Requested-With: XMLHttpRequest`) gets `{"updated": true, "tags": …}` with the tags as stored, or a 403. |

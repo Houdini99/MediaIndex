@@ -208,3 +208,23 @@ def test_promoting_rows_left_alone(scan, staged, user):
     os.remove(path)
     scan()
     assert _rows(user[0])[0]['status'] == 'promoting'
+
+
+def test_one_unusable_file_does_not_stop_the_scan(scan, staged, user, caplog):
+    """A name that isn't UTF-8 and the folder of a user who is gone both
+    make the insert fail; everyone else's files still get queued."""
+    from app.media import staging
+    staging._refused.clear()
+    staged('good.jpg')
+    folder = os.path.join(Config.STAGING_DIR, str(user[0]))
+    with open(os.fsencode(folder) + b'/bad\xff.jpg', 'wb') as f:
+        f.write(b'x')
+    gone = os.path.join(Config.STAGING_DIR, '0')
+    os.makedirs(gone)
+    with open(os.path.join(gone, 'a.jpg'), 'wb') as f:
+        f.write(b'x')
+    scan()
+    scan()
+    assert [(r['fname'], r['status']) for r in _rows(user[0])] == [('good.jpg', 'ready')]
+    skipped = [r for r in caplog.records if 'skipping' in r.getMessage()]
+    assert len(skipped) == 2, 'once per file, not once per scan'

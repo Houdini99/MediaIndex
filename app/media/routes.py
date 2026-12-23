@@ -49,7 +49,7 @@ from ..auth.db import (
 from ..auth.routes import login_required
 from ..config import Config
 from ..extensions import csrf, limiter
-from ..request_parsing import form_flag, json_ids
+from ..request_parsing import MAX_IDS, form_flag, json_ids
 from .. import site_logins
 from ..security_log import failed_login
 
@@ -275,9 +275,13 @@ def _serve_encrypted(folder, fname, owner_uid):
         try:
             spec = range_header[6:].split(',', 1)[0].strip()
             s_part, e_part = spec.split('-', 1)
-            start = int(s_part) if s_part else 0
-            end_inclusive = int(e_part) if e_part else total - 1
-            if start < 0 or end_inclusive >= total or start > end_inclusive:
+            if s_part:
+                start = int(s_part)
+                # An end past the last byte means "to the end" (RFC 9110).
+                end_inclusive = min(int(e_part), total - 1) if e_part else total - 1
+            else:                   # `-500`: the last 500 bytes
+                start = max(0, total - int(e_part))
+            if start < 0 or start > end_inclusive:
                 raise ValueError
         except ValueError:
             return Response(
@@ -360,7 +364,23 @@ def delete(media_id):
 
 def _bad_ids():
     """The bulk actions' answer to a body without a usable `ids` list."""
-    return jsonify({'error': 'ids must be a non-empty list of integers'}), 400
+    return jsonify({'error': f'ids must be a non-empty list of at most '
+                             f'{MAX_IDS} integers'}), 400
+
+
+def _bulk_flash(data, ok, failed, ok_text, failed_text):
+    """Flash a bulk action's outcome. The page sends a big selection in
+    parts: all but the last carry `more`, and the last one carries the
+    earlier parts' counts, so the user reads one message, not one a part."""
+    if data.get('more'):
+        return
+    before = [data.get(k) for k in ('ok_before', 'failed_before')]
+    ok, failed = (n + (b if isinstance(b, int) and 0 < b < 10**6 else 0)
+                  for n, b in zip((ok, failed), before))
+    if ok:
+        flash(f"✅ {ok_text.format(_files(ok))}", "success")
+    if failed:
+        flash(f"❌ {failed_text.format(_files(failed))}", "danger")
 
 
 def _files(n):
@@ -380,10 +400,8 @@ def delete_bulk():
         if delete_media(mid, g.user['id'], is_admin=g.user['is_admin'])
     )
     failed = len(ids) - deleted
-    if deleted:
-        flash(f"✅ {_files(deleted)} deleted.", "success")
-    if failed:
-        flash(f"❌ {_files(failed)} could not be deleted.", "danger")
+    _bulk_flash(data, deleted, failed, '{} deleted.',
+                '{} could not be deleted.')
     return jsonify({'deleted': deleted, 'failed': failed})
 
 
@@ -403,10 +421,8 @@ def privacy_bulk():
     )
     failed = len(ids) - updated
     word = 'private' if private else 'public'
-    if updated:
-        flash(f"✅ {_files(updated)} made {word}.", "success")
-    if failed:
-        flash(f"❌ {_files(failed)} could not be made {word}.", "danger")
+    _bulk_flash(data, updated, failed, f'{{}} made {word}.',
+                f'{{}} could not be made {word}.')
     return jsonify({'updated': updated, 'failed': failed})
 
 
@@ -431,10 +447,8 @@ def edit_bulk():
     if not add and not remove:
         return jsonify({'error': 'nothing to change'}), 400
     updated, failed = bulk_edit_tags(ids, add, remove, g.user['id'], is_admin=g.user['is_admin'])
-    if updated:
-        flash(f"✅ Tags updated on {_files(updated)}.", "success")
-    if failed:
-        flash(f"❌ {_files(failed)} could not be updated.", "danger")
+    _bulk_flash(data, updated, failed, 'Tags updated on {}.',
+                '{} could not be updated.')
     return jsonify({'updated': updated, 'failed': failed})
 
 
@@ -487,11 +501,21 @@ def media_meta(media_id):
 @media_bp.route('/api/media')
 @login_required
 def api_media():
+    """A page of the gallery: the items after the one with id `after` (what
+    infinite scroll sends), or page number `page`."""
     where, sort, sort_seed = _gallery_filters()
+    after = _int_arg('after', None)
     page = max(1, min(_int_arg('page', 1), 9999))
-    media = get_media(**where, page=page, sort=sort, sort_seed=sort_seed)
-    total = get_media_count(**where)
-    has_more = (page * Config.PAGE_SIZE) < total
+    if after is not None:
+        # One more than a page, to know whether another follows.
+        media = get_media(**where, sort=sort, sort_seed=sort_seed,
+                          after=max(0, min(after, 2**62)),
+                          limit=Config.PAGE_SIZE + 1)
+        has_more = len(media) > Config.PAGE_SIZE
+        media = media[:Config.PAGE_SIZE]
+    else:
+        media = get_media(**where, page=page, sort=sort, sort_seed=sort_seed)
+        has_more = (page * Config.PAGE_SIZE) < get_media_count(**where)
     result = [
         {
             'id': m['id'],

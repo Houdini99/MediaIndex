@@ -41,10 +41,18 @@ from werkzeug.security import generate_password_hash
 
 from app.config import Config
 
-# Nothing a test does may write into the real log/ folder: on a server that
-# folder is the live stack's bind mount. The app fixture narrows this to a
-# per-test directory; this covers tests that don't use it.
+# Nothing a test does may write into the real log/, media_files/, … folders:
+# on a server they are the live stack's bind mounts. The app fixture narrows
+# these to per-test directories; this covers tests that don't use it, and
+# ones that undo its monkeypatches.
 Config.LOG_FOLDER = tempfile.mkdtemp(prefix='mediaindex-test-log-')
+_scratch = tempfile.mkdtemp(prefix='mediaindex-test-data-')
+for _name, _sub in (('UPLOAD_FOLDER', 'media_files'),
+                    ('THUMB_FOLDER', 'thumbnails'),
+                    ('DATA_DIR', 'data'),
+                    ('STAGING_DIR', 'staging'),
+                    ('STAGING_THUMB_DIR', 'thumbnails/staging')):
+    setattr(Config, _name, os.path.join(_scratch, _sub))
 
 
 # ── Offline stand-ins for the bot's dependencies ──────────────────────────

@@ -35,7 +35,9 @@ space, and the banned and watched IP addresses.
   there is always at least one admin.
 - **Delete a user.** You choose what happens to their media: delete it, or
   give it to another user. Private files given to someone else are
-  re-encrypted with the new owner's key.
+  re-encrypted with the new owner's key. If some can't be, because the
+  disk is full for example, the user is kept and nothing is lost: fix the
+  cause and delete them again to carry on.
 
 **IP bans:** the addresses banned automatically after 10 failed logins,
 and the addresses that are close to it. You can lift a ban, or ban an
@@ -64,6 +66,12 @@ disk and lists:
 Each list has a one-click fix: remove the items, delete the files, or
 render the thumbnails again. Files less than an hour old are never treated
 as orphans, because an upload in progress looks like one for a moment.
+
+If more than half of all media files are missing, removing the items is
+turned off: the media folder is then most likely not mounted, or only
+partly restored, and the items would be fine once it is back. The same
+goes for deleting orphans when more than half of all media files have no
+item: the database is then most likely empty or an old backup.
 
 ## Duplicate finder
 
@@ -146,7 +154,9 @@ side; swipe for the rest.
    **Resolve all** does this for every group at the current settings,
    after showing how many items it will move.
 2. **Delete** in the quarantine removes items for good, files and
-   thumbnails included. Nothing is deleted before that.
+   thumbnails included. Nothing is deleted before that. An item whose
+   kept copy no longer exists is not deleted, because it is the last one;
+   restore it to keep it.
 
 **Not duplicates** hides a group for good. Hidden pairs are listed under
 *Not duplicates* and can be brought back; **Undo** on the card also brings

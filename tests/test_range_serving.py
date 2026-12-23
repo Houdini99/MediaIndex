@@ -50,9 +50,32 @@ def test_range_open_ended(client, private_upload):
     assert resp.data == data[100:]
 
 
-def test_range_out_of_bounds_416(client, private_upload):
+def test_range_end_past_the_file_is_cut_to_it(client, private_upload):
+    """Players ask for fixed-size chunks; the last one runs past the end."""
     fname, data = private_upload
-    resp = client.get(f'/media/{fname}', headers={'Range': f'bytes=0-{len(data)}'})
+    n = len(data)
+    resp = client.get(f'/media/{fname}', headers={'Range': f'bytes=10-{n + 500}'})
+    assert resp.status_code == 206
+    assert resp.data == data[10:]
+    assert resp.headers['Content-Range'] == f'bytes 10-{n - 1}/{n}'
+
+
+@pytest.mark.parametrize('last', [1, 17, 40, 10**6])
+def test_range_suffix_is_the_end_of_the_file(client, private_upload, last):
+    fname, data = private_upload
+    n = len(data)
+    resp = client.get(f'/media/{fname}', headers={'Range': f'bytes=-{last}'})
+    assert resp.status_code == 206
+    assert resp.data == data[-last:]
+    assert resp.headers['Content-Range'] == \
+        f'bytes {max(0, n - last)}-{n - 1}/{n}'
+
+
+@pytest.mark.parametrize('start', ['{n}-', '{n}-{n}', '-0'])
+def test_range_out_of_bounds_416(client, private_upload, start):
+    fname, data = private_upload
+    resp = client.get(f'/media/{fname}', headers={
+        'Range': 'bytes=' + start.format(n=len(data))})
     assert resp.status_code == 416
     assert resp.headers['Content-Range'] == f'bytes */{len(data)}'
 

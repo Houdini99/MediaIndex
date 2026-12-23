@@ -119,6 +119,25 @@ def test_video_event_is_deferred_to_thumb_worker(client, logged_in, fake_redis, 
     assert event['filepath'].endswith('.mp4')
 
 
+@pytest.mark.parametrize('then', ['private', 'deleted', 'nothing'])
+def test_a_video_hidden_while_its_thumbnail_renders_is_not_announced(
+        client, logged_in, fake_redis, monkeypatch, then):
+    """The event was built at upload, when the item was still public."""
+    from app.media import tasks
+    from app.media.ingest import set_media_privacy
+    jobs = []
+    monkeypatch.setattr('app.media.ingest.enqueue_video_thumb',
+                        lambda *a, notify_event=None: jobs.append((*a, notify_event)))
+    _upload(client, b'not-really-a-video-3', name='holiday.mp4')
+    mid = get_all_media_paths()[0][0]
+    if then == 'private':
+        assert set_media_privacy(mid, True, logged_in)
+    elif then == 'deleted':
+        client.post(f'/delete/{mid}')
+    tasks._run_job(*jobs[0])
+    assert len(fake_redis.events) == (1 if then == 'nothing' else 0)
+
+
 def test_private_video_job_carries_no_event(client, logged_in, fake_redis, monkeypatch):
     jobs = []
     monkeypatch.setattr('app.media.ingest.enqueue_video_thumb',

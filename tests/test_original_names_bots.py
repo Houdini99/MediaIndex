@@ -66,6 +66,23 @@ class _Channel:
         self.sent.append(kw)
 
 
+def test_an_item_hidden_while_its_event_waited_is_not_announced(
+        tmp_path, monkeypatch):
+    """The bot was offline; meanwhile the owner made the item private, which
+    renames its file."""
+    monkeypatch.setattr(notifier.config, 'MEDIA_DIR', str(tmp_path))
+    (tmp_path / 'secret.png.enc').write_bytes(b'x')
+
+    class Channel:
+        guild = None
+
+        async def send(self, **kw):
+            raise AssertionError('announced')
+    run(notifier._announce(Channel(), {
+        'filepath': 'secret.png', 'thumb': None, 'tags': 'a', 'type': 'image',
+        'uploaded_by': 'alice'}))
+
+
 def test_announcement_links_and_attaches_an_awkward_name(tmp_path, monkeypatch):
     name = 'Holiday #3 (50%) 🎉.png'
     (tmp_path / name).write_bytes(b'png')

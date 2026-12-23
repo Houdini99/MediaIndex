@@ -895,10 +895,14 @@ def quarantine_group(keep_id, loser_ids, merge_tags, user_id, distance=None):
     `merge_tags` the losers' tags are unioned onto the keeper first, so
     purging later cannot lose tagging work.
 
+    A keeper that is itself in the quarantine (a page left open while the
+    group was resolved the other way round) is refused: a purge would then
+    delete every copy.
+
     Returns (quarantined, failed).
     """
     keeper = get_media_by_id(keep_id)
-    if not keeper:
+    if not keeper or keep_id in dupes_db.quarantined_ids():
         return 0, len(loser_ids)
 
     merged = tag_list(keeper['tags'])
@@ -956,6 +960,21 @@ def unmerge_tags(keeper_id, tags, user_id):
     return update_media_tags(keeper_id, tag_str(kept), user_id, is_admin=True)
 
 
+def _kept_copy_exists(mid, keeper_of):
+    """Whether the copy kept instead of the quarantined item `mid` is still
+    there, file included. `keeper_of` maps every quarantined id to its
+    keeper; a keeper that was quarantined later in favour of a third copy
+    is followed to that one."""
+    seen = set()
+    while mid in keeper_of and mid not in seen:
+        seen.add(mid)
+        mid = keeper_of[mid]
+    if mid is None or mid in keeper_of:     # deleted, or a circle
+        return False
+    row = get_media_by_id(mid)
+    return bool(row) and os.path.isfile(media_path(row['filepath']))
+
+
 def purge_quarantine(ids, user_id):
     """Step two: permanently delete quarantined items, files and all.
 
@@ -963,11 +982,21 @@ def purge_quarantine(ids, user_id):
     file and the thumbnail as well as the row — so a purge leaves no orphans
     behind for the integrity check to find.
 
+    An item whose kept copy is gone is not a duplicate any more but the
+    last one, so it stays and counts as failed.
+
     Returns (deleted, failed, freed_bytes).
     """
     rows = dupes_db.fetch_quarantine_rows(ids)
+    # Decided before anything is deleted: a deleted keeper clears the
+    # keeper_id of the rows that name it.
+    keeper_of = {m: k for m, _tags, k in dupes_db.fetch_quarantine_rows()}
+    safe = {m for m, _tags, _k in rows if _kept_copy_exists(m, keeper_of)}
     deleted = failed = freed = 0
     for mid, _tags, _keeper in rows:
+        if mid not in safe:
+            failed += 1
+            continue
         row = get_media_by_id(mid)
         size = _file_bytes(row['filepath']) if row else 0
         if delete_media(mid, user_id, is_admin=True):
