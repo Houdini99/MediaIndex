@@ -113,9 +113,9 @@ The bot reads messages in the ingest channel from members holding
 - **attachments**, including in forwarded messages;
 - **links in the text** — see [Link downloads](link-downloads.md) for how
   a link becomes a file, including video sites through yt-dlp, Bunkr
-  files and albums, Filester files, and MEGA files and folders. A MEGA
-  link sent without its key gets a reply asking for the key (see
-  [MEGA](link-downloads.md#mega));
+  files and albums, Filester files, GoFile folders, and MEGA files and
+  folders. A MEGA link sent without its key gets a reply asking for the
+  key (see [MEGA](link-downloads.md#mega));
 - **media behind embeds**, such as GIFs from Discord's GIF picker and
   image links Discord previews. Discord adds a link's preview a moment
   after the message, so when a page link has none yet, the bot waits up

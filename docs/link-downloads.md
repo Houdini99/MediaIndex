@@ -11,6 +11,7 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
 - [Video sites (yt-dlp)](#video-sites-yt-dlp)
 - [Bunkr](#bunkr)
 - [Filester](#filester)
+- [GoFile](#gofile)
 - [MEGA](#mega)
   - [Real-Debrid through Cloudflare WARP](#real-debrid-through-cloudflare-warp)
 - [Site logins](#site-logins)
@@ -27,7 +28,8 @@ settings, see [Configuration](configuration.md#discord-bot-discord-bot).
    broken file. [Bunkr](#bunkr) links are the exception: they are pages,
    and the bots fetch the file behind them. A Bunkr album link becomes one
    download per file. [MEGA](#mega) file and folder links are read through
-   MEGA's own API, and a folder becomes one download per file.
+   MEGA's own API, and [GoFile](#gofile) links through GoFile's; a folder
+   becomes one download per file.
 2. **A link a yt-dlp extractor claims** (YouTube, TikTok, Reddit, X and the
    other sites yt-dlp supports) is downloaded with yt-dlp.
 3. **Any other link** is asked what it serves, with one `HEAD` request, the
@@ -55,7 +57,8 @@ in Discord or a reply in Telegram.
 
 The index remembers which link each file came from, for links that name
 one fixed file: a MEGA file (alone or in a folder), a Bunkr file page,
-and a Filester file. Paste the same MEGA folder a week later and the bots
+a Filester file, and a file in a GoFile folder. Paste the same MEGA or
+GoFile folder a week later and the bots
 download only the files that are new. The rest are skipped before a byte
 is downloaded:
 
@@ -66,7 +69,7 @@ is downloaded:
   the new files.
 
 The index stores a hash of the bot's id for the link (`mega:<folder>/<file>`,
-`bunkr:<slug>`), never the link itself or its MEGA key. A file sent again
+`bunkr:<slug>`, `gofile:<file>`), never the link itself or its MEGA key. A file sent again
 and rejected as a duplicate also records its link, so files indexed before
 this feature are skipped from their next time on. Deleting an item forgets
 its links. Video-site pages and plain media links are fetched every time,
@@ -161,6 +164,50 @@ A link Filester has no file for (deleted, or a mistyped id) is refused
 like any other page link, and the container log has a `filester:` line
 with Filester's reason. If the file goes away while a link waits for its
 tags or a retry, the 🚫 or reply gives that reason ("File not found").
+
+## GoFile
+
+yt-dlp dropped GoFile in its 2026.12 release, and now answers every
+`gofile.io` link with "This website is no longer supported since it has
+been determined to be primarily used for piracy". So the bots read GoFile
+links themselves (`bots_common/gofile.py`), the way GoFile's own page
+does:
+
+1. GoFile hands the bot a guest account, which it keeps while it runs.
+2. GoFile's API lists the folder behind the link
+   (`https://gofile.io/d/<code>`).
+3. Each file is downloaded from the GoFile server the listing names, with
+   the guest account's token as a cookie.
+
+A GoFile link is always a folder, even when it holds one video. Its
+images and videos are taken like a [Bunkr album's](#albums):
+
+- In order, by name: the folder's own files first, then its sub-folders'
+  (at most 20 folders are read per link).
+- At most `*_ALBUM_MAX_FILES` (20) per link. Files the index doesn't take
+  are skipped, and the bot says what it left out.
+- In Discord, a folder of several files gets one status message. A folder
+  of one reports like a single file.
+- With `*_ALBUM_MAX_FILES` set to `0`, a folder that holds one image or
+  video is still taken, and one with more is refused.
+- At most 10 GoFile links per message are read.
+
+The folder is listed again right before each download (a listing is
+reused for 10 minutes), so a Telegram link waiting for its tags, or a
+Discord retry after a restart, still works. When a GoFile server turns
+the guest account down, the bot gets a new account and tries once more.
+Each file counts against the direct-link limit (`*_LINK_MAX_MB`), checked
+against the size GoFile names before anything is transferred, and every
+request is checked like any other download.
+
+A folder that is gone, password-protected or private is answered with a
+🚫 or a reply that says so. Password-protected folders are not handled.
+When GoFile limits how often the bot can ask, the reply says to try
+again in a while; if that happens during a download, the bot answers ⏳
+and tries again later on its own. GoFile changes its page's script now
+and then. When a change breaks the bots, the reply says the site may have
+changed, and the container log has a `gofile:` line naming the step that
+failed.
 
 ## MEGA
 

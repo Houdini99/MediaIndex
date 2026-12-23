@@ -30,6 +30,10 @@ They share how that fetch is made —
     only, the link included (bots_common/realdebrid.py) — and otherwise
     straight from MEGA, decrypted on the way to disk
     (bots_common/mega.py).
+  * **GoFile.** A GoFile link is a folder, read into its files first
+    (Downloader.read_albums as well). Each file is asked of GoFile's API
+    again right before the transfer, with the guest account's cookie
+    (bots_common/gofile.py).
 
 — and the Downloader that owns the session both use. Each bot subclasses
 it with what it does around the fetch (the Discord bot re-signs an
@@ -41,7 +45,7 @@ import time
 
 import aiohttp
 
-from . import bunkr, filester, mega, parsing, sniff
+from . import bunkr, filester, gofile, mega, parsing, sniff
 from .resolver import PROGRESS_INTERVAL
 
 #: Content types that mean "you got the web page, not the file".
@@ -134,17 +138,23 @@ class Downloader:
           * Bunkr albums — the first sniff.MAX_PER_MESSAGE of them;
           * MEGA links that carry their key — the first
             mega.MAX_PER_MESSAGE: a folder becomes its files at every
-            depth, a file an Album of one, not `grouped`.
+            depth, a file an Album of one, not `grouped`;
+          * GoFile links — the first gofile.MAX_PER_MESSAGE: a folder
+            becomes its files, sub-folders included.
 
         The files are links fetch downloads like any other. `limit` caps
-        how many are taken from each album or folder; 0 turns both off,
-        while a single MEGA file is still read."""
+        how many are taken from each album or folder; 0 turns them off,
+        while a single MEGA file, or a GoFile folder of one, is still
+        read."""
         urls = list(dict.fromkeys(urls))
         albums = set([url for url in urls if limit
                       and bunkr.is_album_link(url)][:sniff.MAX_PER_MESSAGE])
         megas = set([url for url in urls if (link := mega.parse(url))
                      and link.has_key][:mega.MAX_PER_MESSAGE])
-        wanted = [url for url in urls if url in albums or url in megas]
+        gofiles = set([url for url in urls
+                       if gofile.is_link(url)][:gofile.MAX_PER_MESSAGE])
+        wanted = [url for url in urls
+                  if url in albums or url in megas or url in gofiles]
         if not wanted:
             return {}
         session = self.session()
@@ -152,6 +162,8 @@ class Downloader:
             bunkr.read_album(session, url, allowed_ext, limit)
             if url in albums else
             mega.read(session, url, allowed_ext, limit)
+            if url in megas else
+            gofile.read(session, url, allowed_ext, limit)
             for url in wanted))
         return dict(zip(wanted, found))
 
@@ -169,7 +181,8 @@ async def fetch(session, url, dst, label, max_bytes=None, debrid=None):
     A Bunkr or Filester link is swapped for a freshly tokened link to its
     file first. A MEGA file comes through `debrid` (a
     realdebrid.RealDebrid) when there is one and it can, else from MEGA
-    (see _fetch_mega).
+    (see _fetch_mega). A file of a GoFile folder is looked up again and
+    fetched with the guest account's cookie (see _fetch_gofile).
 
     Raises Blocked for a URL that is not on the public internet, TooLarge
     for an oversized file, NotAFile for a web page where the file should
@@ -178,6 +191,9 @@ async def fetch(session, url, dst, label, max_bytes=None, debrid=None):
     """
     if mega.is_link(url):
         await _fetch_mega(session, url, dst, label, max_bytes, debrid)
+        return
+    if gofile.is_file_link(url):
+        await _fetch_gofile(session, url, dst, label, max_bytes)
         return
     host = _token_host(url)
     if host:
@@ -215,6 +231,31 @@ async def _fetch_mega(session, url, dst, label, max_bytes, debrid):
         raise NotAFile(str(e)) from e
     except (mega.Busy, mega.Corrupt) as e:
         raise TryLater(str(e)) from e
+
+
+async def _fetch_gofile(session, url, dst, label, max_bytes):
+    """One file of a GoFile folder onto disk, from the store server a
+    fresh look at the folder names. A store server that turns the guest
+    account's token down (401, 403) gets one more try, with a new account
+    and a new listing; `dst` is rewritten from the start."""
+    for attempt in (0, 1):
+        try:
+            found = await gofile.file_source(session, url, fresh=attempt > 0)
+        except gofile.Unreadable as e:
+            raise NotAFile(str(e)) from e
+        except gofile.Busy as e:
+            raise TryLater(str(e)) from e
+        if max_bytes and found.size and found.size > max_bytes:
+            raise TooLarge(found.size)   # known up front: nothing transferred
+        async with sniff.follow_public(session, 'GET', found.url,
+                                       headers=found.headers) as (_, resp):
+            if resp.status in (401, 403) and not attempt:
+                logging.info("download: %s — GoFile's server answered HTTP "
+                             "%s; asking again with a new guest account",
+                             label, resp.status)
+                continue
+            await _stream(resp, dst, label, max_bytes)
+        return
 
 
 async def _fetch_source(session, source, dst, label, max_bytes):

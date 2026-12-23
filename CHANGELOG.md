@@ -6,6 +6,19 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Both bots download GoFile links (`gofile.io/d/…`) again. yt-dlp 2026.12
+  dropped GoFile and answers every GoFile link with "This website is no
+  longer supported since it has been determined to be primarily used for
+  piracy", so the bots now read GoFile folders themselves, through
+  GoFile's own API with a guest account. A folder becomes one download
+  per image or video, sub-folders included, like a MEGA folder, and a
+  folder pasted again downloads only its new files. A folder of one video
+  still works with albums turned off (`*_ALBUM_MAX_FILES=0`). Rebuild both
+  bot images with `./build.sh discord telegram`. See
+  [Link downloads](docs/link-downloads.md#gofile).
+
 ## [1.6.1] — 2026-12-15
 
 Uploaded files keep their original name instead of a hash, from every

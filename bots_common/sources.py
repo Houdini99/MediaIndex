@@ -8,17 +8,18 @@ downloading them all again only for the index to discard each one as a
 duplicate.
 
 Only hosts whose links name one fixed file get an id: a MEGA file, a
-Bunkr file page, a Filester file. A platform page yt-dlp resolves, or a
-plain media link, is fetched every time as before.
+Bunkr file page, a Filester file, a file of a GoFile folder. A platform
+page yt-dlp resolves, or a plain media link, is fetched every time as
+before.
 """
-from . import bunkr, filester, mega
+from . import bunkr, filester, gofile, mega
 
 
 def source_id(url):
     """The source id of a link, or None for a link without one."""
     if not isinstance(url, str):
         return None
-    for module in (mega, bunkr, filester):
+    for module in (mega, bunkr, filester, gofile):
         found = module.source_id(url)
         if found:
             return found

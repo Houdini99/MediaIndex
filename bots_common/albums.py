@@ -1,9 +1,11 @@
-"""One link that stands for several files: a Bunkr album, a MEGA folder.
+"""One link that stands for several files: a Bunkr album, a MEGA folder,
+a GoFile folder.
 
-Both are read once, when the message arrives, into the files the index
-takes (bots_common/bunkr.py, bots_common/mega.py); each file then
-downloads through download.fetch as if its own link had been sent. The
-bots only need to know what came of the link, and that is an Album.
+Each is read once, when the message arrives, into the files the index
+takes (bots_common/bunkr.py, bots_common/mega.py, bots_common/gofile.py);
+each file then downloads through download.fetch as if its own link had
+been sent. The bots only need to know what came of the link, and that is
+an Album.
 
 A MEGA *file* link comes back as an Album too, of one file and not
 `grouped`: like an album, it has to be read before the bot knows its

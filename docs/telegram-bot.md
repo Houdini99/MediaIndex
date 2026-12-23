@@ -109,9 +109,10 @@ are announced in Discord like any other upload; private ones are not.
 Send a link, and the bot downloads what it points at: directly for a link
 to a file, through yt-dlp for video sites, file by file for a
 [Bunkr](link-downloads.md#bunkr) file or album, through Filester's
-API for a [Filester](link-downloads.md#filester) file, and through
-Real-Debrid (over Cloudflare WARP) or straight from MEGA for a [MEGA](link-downloads.md#mega)
-file or folder. [Link downloads](link-downloads.md) describes how links
+API for a [Filester](link-downloads.md#filester) file, file by file
+through GoFile's API for a [GoFile](link-downloads.md#gofile) folder, and
+through Real-Debrid (over Cloudflare WARP) or straight from MEGA for a
+[MEGA](link-downloads.md#mega) file or folder. [Link downloads](link-downloads.md) describes how links
 are handled, logged in and limited. A page that no yt-dlp extractor
 recognises and that doesn't serve a file is checked for a video player of
 its own, and refused when it has none.

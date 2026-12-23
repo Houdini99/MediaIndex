@@ -37,8 +37,8 @@ from telegram.ext import (
     filters,
 )
 
-from bots_common import (env, mega, realdebrid, resolver, retry, site_logins,
-                         sniff, sources)
+from bots_common import (env, gofile, mega, realdebrid, resolver, retry,
+                         site_logins, sniff, sources)
 from bots_common.index_client import AuthError, IndexUnavailable
 
 from . import config, download, parsing
@@ -517,8 +517,8 @@ class IndexBot:
         (a Bunkr album or MEGA link nothing comes of, a keyless MEGA link
         whose key was asked for).
 
-        A Bunkr album or a MEGA folder becomes one item per file, a MEGA
-        file one item (see _read_albums). A MEGA link without its key is
+        A Bunkr album, a MEGA folder or a GoFile folder becomes one item
+        per file, a MEGA file one item (see _read_albums). A MEGA link without its key is
         parked until the sender sends the key (_ask_for_key); `tag_text`
         goes with it.
 
@@ -541,10 +541,10 @@ class IndexBot:
             message, [url for url in urls if url not in keyless])
         names = {url: parsing.media_url_info(url, config.ALLOWED_EXT)
                  for url in urls}
-        # MEGA links are settled above, one way or the other: no other
-        # path could read them.
+        # MEGA and GoFile links are settled above, one way or the other:
+        # no other path could read them (yt-dlp refuses GoFile outright).
         pages = [url for url in urls if not names[url] and url not in albums
-                 and not mega.is_link(url)]
+                 and not mega.is_link(url) and not gofile.is_link(url)]
         resolvable = set()
         if pages and self._resolver_enabled():
             # The first call compiles every extractor's URL regex (~2000
@@ -570,7 +570,7 @@ class IndexBot:
                     for i, (link, name) in enumerate(albums[url].files))
                 continue
             fetch_url, name = served.get(url, (url, names[url]))
-            if mega.is_link(url):
+            if mega.is_link(url) or gofile.is_link(url):
                 continue        # keyless (asked about) or past the cap
             if not name and url not in resolvable:
                 logging.info("links: nothing ingestible behind %s", url)
@@ -686,19 +686,22 @@ class IndexBot:
         return [item for item in items if ids[item.key] not in known]
 
     async def _read_albums(self, message, urls):
-        """{url: albums.Album} for the Bunkr albums and the MEGA links
-        (with their key) among `urls`, each read into the files it holds —
-        at most TELEGRAM_ALBUM_MAX_FILES of an album's or folder's.
+        """{url: albums.Album} for the Bunkr albums, the MEGA links (with
+        their key) and the GoFile links among `urls`, each read into the
+        files it holds — at most TELEGRAM_ALBUM_MAX_FILES of an album's or
+        folder's.
 
         Reading one is a request for its file list, not a download, so it
         happens before the tags are asked for — the prompt can then say
         how many files are waiting. What an album or folder leaves out is
         said here, and so is why nothing comes of a link; yt-dlp has no
-        Bunkr or MEGA support, so no later path could do better with it.
-        With albums turned off (0), only MEGA links are read: a folder is
-        then refused, a single file still taken.
+        Bunkr or MEGA support and refuses GoFile, so no later path could do
+        better with it. With albums turned off (0), only MEGA and GoFile
+        links are read: a folder is then refused, a single MEGA file or a
+        GoFile folder of one still taken.
         """
-        urls = [u for u in urls if config.ALBUM_MAX_FILES or mega.is_link(u)]
+        urls = [u for u in urls if config.ALBUM_MAX_FILES or mega.is_link(u)
+                or gofile.is_link(u)]
         if not urls:
             return {}
         albums = await self.downloads.read_albums(

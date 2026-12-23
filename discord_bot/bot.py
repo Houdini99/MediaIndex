@@ -37,8 +37,8 @@ import uuid
 import aiohttp
 import discord
 
-from bots_common import (env, mega, realdebrid, resolver, site_logins, sniff,
-                         sources)
+from bots_common import (env, gofile, mega, realdebrid, resolver,
+                         site_logins, sniff, sources)
 from bots_common.download import NotAFile, TooLarge, TryLater
 from bots_common.index_client import AuthError, IndexUnavailable
 
@@ -823,12 +823,13 @@ class IndexBot(discord.Client):
     async def _gather_sources(self, message, keys=None):
         """Everything ingestible in a message: attachments (incl. forwarded
         snapshots), direct media links in the text, the files of a Bunkr
-        album or a MEGA folder, a MEGA file, and media behind embeds (GIF
-        picker, unfurled image/GIF links). Returns (sources, tag_text,
-        urls) — tag_text is the author's text with URLs removed, so a link
-        post can carry a tag list too; urls feed the yt-dlp fallback when
-        nothing was directly ingestible, and leave out the albums and every
-        MEGA link, which are settled here (a keyless one by
+        album, a MEGA folder or a GoFile folder, a MEGA file, and media
+        behind embeds (GIF picker, unfurled image/GIF links). Returns
+        (sources, tag_text, urls) — tag_text is the author's text with URLs
+        removed, so a link post can carry a tag list too; urls feed the
+        yt-dlp fallback when nothing was directly ingestible, and leave out
+        the albums and every MEGA and GoFile link, which are settled here
+        (yt-dlp refuses GoFile outright; a keyless MEGA link is settled by
         _handle_message, which asks for its key). `keys` fill in the
         keys the sender sent for keyless MEGA links."""
         sources, seen = [], set()
@@ -851,7 +852,8 @@ class IndexBot(discord.Client):
             message, [u for u in urls if u not in seen
                       and not mega.needs_key(u)])
         sources.extend(self._album_sources(albums, seen))
-        urls = [u for u in urls if u not in albums and not mega.is_link(u)]
+        urls = [u for u in urls if u not in albums and not mega.is_link(u)
+                and not gofile.is_link(u)]
         # First call compiles every extractor's URL regex — off the loop.
         claimed = set(await asyncio.to_thread(resolver.filter_resolvable,
                                               list(dict.fromkeys(urls)))) \
@@ -906,19 +908,22 @@ class IndexBot(discord.Client):
         return sources
 
     async def _read_albums(self, message, urls):
-        """{url: albums.Album} for the Bunkr albums and the MEGA links
-        (with their key) among `urls`, each read into the files it holds —
-        at most DISCORD_ALBUM_MAX_FILES of an album's or folder's.
+        """{url: albums.Album} for the Bunkr albums, the MEGA links (with
+        their key) and the GoFile links among `urls`, each read into the
+        files it holds — at most DISCORD_ALBUM_MAX_FILES of an album's or
+        folder's.
 
         A link nothing comes of is settled here, with its 🚫 and its
         reason. No later path could do better — yt-dlp has no Bunkr or
-        MEGA support — so these links are not handed on. What an album
-        with files leaves out is said at the top of its status message,
-        once its files are ingested (_ingest_all). With albums turned off
-        (0), only MEGA links are read: a folder is then refused here, a
-        single file still taken.
+        MEGA support and refuses GoFile — so these links are not handed
+        on. What an album with files leaves out is said at the top of its
+        status message, once its files are ingested (_ingest_all). With
+        albums turned off (0), only MEGA and GoFile links are read: a
+        folder is then refused here, a single MEGA file or a GoFile folder
+        of one still taken.
         """
-        urls = [u for u in urls if config.ALBUM_MAX_FILES or mega.is_link(u)]
+        urls = [u for u in urls if config.ALBUM_MAX_FILES or mega.is_link(u)
+                or gofile.is_link(u)]
         if not urls:
             return {}
         albums = await self._downloader.read_albums(

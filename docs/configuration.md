@@ -104,7 +104,7 @@ See [Discord bot](discord-bot.md) for what each feature does, and
 | `DISCORD_LOOKUP_TTL` | no | `60` | Seconds the bot caches which index account a Discord user is linked to. |
 | `DISCORD_FORWARD_TAG_WAIT` | no | `15` | Seconds an untagged forward waits for a follow-up message with its tags. `0` doesn't wait. |
 | `DISCORD_LINK_MAX_MB` | no | `512` | Size limit for a file downloaded from a link or an embed, in MB. Attachments are limited by Discord's own upload limit instead. |
-| `DISCORD_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files still work). |
+| `DISCORD_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr), [GoFile folder](link-downloads.md#gofile) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files, and GoFile folders of one file, still work). |
 | `REAL_DEBRID_API_KEY` | no | — | Private API token of a [Real-Debrid](https://real-debrid.com/apitoken) account. [MEGA](link-downloads.md#mega) files then come through Real-Debrid first, and straight from MEGA when it can't help. Both bots read this one variable; set it once. |
 | `REAL_DEBRID_PROXY` | no | `http://warp:8080` in the compose file, empty in the code | The [Cloudflare WARP proxy](link-downloads.md#real-debrid-through-cloudflare-warp) every Real-Debrid request goes through. Empty turns Real-Debrid off even with a token: it is never reached from the server's own address. Must be an `http://` URL. |
 | `DISCORD_LOG_CHANNEL_ID` | no | — | Channel for status lines (startup, each ingest result, failures). Unset turns it off; a value that is not a number stops the bot at startup. |
@@ -182,7 +182,7 @@ See [Telegram bot](telegram-bot.md) and [Link downloads](link-downloads.md).
 |---|---|---|---|
 | `TELEGRAM_LINKS` | no | `true` | Download links sent to the bot. `false` ignores links. |
 | `TELEGRAM_LINK_MAX_MB` | no | `512` | Size limit for a link that points straight at a file, in MB. |
-| `TELEGRAM_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files still work). |
+| `TELEGRAM_ALBUM_MAX_FILES` | no | `20` | Files taken from one [Bunkr album](link-downloads.md#bunkr), [GoFile folder](link-downloads.md#gofile) or [MEGA folder](link-downloads.md#mega) link, in order. `0` turns albums and folders off (single MEGA files, and GoFile folders of one file, still work). |
 | `REAL_DEBRID_API_KEY` | no | — | The same Real-Debrid token as the Discord bot's (one variable for both); see [MEGA](link-downloads.md#mega). |
 | `REAL_DEBRID_PROXY` | no | `http://warp:8080` in the compose file | The same WARP proxy as the Discord bot's. |
 | `TELEGRAM_YTDLP` | no | `true` | Download links to video sites with yt-dlp. `false` keeps direct file links working. |
